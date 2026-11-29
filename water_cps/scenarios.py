@@ -92,6 +92,28 @@ def default_scenario() -> Scenario:
     )
 
 
+def period_scenario(period: int) -> Scenario:
+    """재학습·섀도 운전용 다음 운전 기간 (period=1 이면 31~44일차, 14일씩). 기본 시나리오(1~30일)가
+    끝난 뒤의 운전을 흉내 낸다. 네 기간마다 되풀이한다.
+        1: 호우 1번   2: 호우 + 고탁도   3: 작은 호우 1번   4: 조류 + 호우 (여유 조정이 물러나는 경우)"""
+    start = period_start_seconds(period)
+    day = 86400
+    kind = (period - 1) % 4 + 1
+    if kind == 1:
+        return Scenario(storms=[StormEvent(start_seconds=start + 9 * day, peak_ntu=250.0)])
+    if kind == 2:
+        return Scenario(storms=[StormEvent(start_seconds=start + 9 * day, peak_ntu=350.0)],
+                        high_turbidity_events=[HighTurbidityEvent(start_seconds=start + 3 * day, peak_ntu=70.0)])
+    if kind == 3:
+        return Scenario(storms=[StormEvent(start_seconds=start + 10 * day, peak_ntu=120.0)])
+    return Scenario(storms=[StormEvent(start_seconds=start + 2 * day, peak_ntu=180.0)],
+                    algae_events=[AlgaeEvent(start_seconds=start + 9 * day, end_seconds=start + 12 * day)])
+
+
+def period_start_seconds(period: int) -> int:
+    return (30 + 14 * (period - 1)) * 86400
+
+
 # ---------------------------------------------------------------------------
 # 핵심 함수
 # ---------------------------------------------------------------------------

@@ -28,16 +28,19 @@ WATER_CPS_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_CSV = os.path.join(WATER_CPS_DIR, 'dataset', 'train.csv')
 TABLE_FILE = os.path.join(WATER_CPS_DIR, 'dataset', 'baseline_table.json')
 
-# 탁도 구간 경계 (NTU). 마지막 구간은 위로 열려 있다
-BAND_EDGES = [0, 10, 20, 50, 100, 200, 500]
+# 탁도 구간 경계 (NTU). 마지막 구간은 위로 열려 있다.
+# 10 NTU 위는 촘촘하게 나눈다. 구간이 넓으면(예: 20~50) 구간 아래쪽 탁도에서 기준값이 필요량보다 5 mg/L
+# 가까이 높아져, 호우가 잦아드는 동안 정상 AI 추천이 게이트웨이 ⑦(기준값 −3.5)에 연속으로 걸려 폴백했다
+# (재학습 검증 기간 1, 21 NTU에서 AI 19.9 / 기준값 23.7, 2026-11-30). 0~10 구간(평상시)은 그대로다.
+BAND_EDGES = [0, 10, 13, 16, 20, 25, 32, 40, 50, 65, 80, 100, 130, 160, 200, 300, 500]
 PERCENTILE = 0.95
 MARGIN = 2.0          # 운영자 과주입 여유와 같은 값
 WARMUP_STEPS = 600    # 5시간 지연 큐가 처음 값으로 차 있는 구간
 
 
-def band_index(turbidity):
+def band_index(turbidity, edges=BAND_EDGES):
     index = 0
-    for i, edge in enumerate(BAND_EDGES):
+    for i, edge in enumerate(edges):
         if turbidity >= edge:
             index = i
     return index
@@ -82,7 +85,9 @@ def load(path=TABLE_FILE):
 
 
 def table_dose(turbidity, table):
-    return table['bands'][band_index(turbidity)]['dose_mg_per_l']
+    # 구간 경계는 표에 적힌 것을 쓴다 (경계를 바꾸기 전에 만든 표도 그대로 읽힌다)
+    edges = [band['from_ntu'] for band in table['bands']]
+    return table['bands'][band_index(turbidity, edges)]['dose_mg_per_l']
 
 
 def jar_correction(jar_test_dose, turbidity_at_test, table):

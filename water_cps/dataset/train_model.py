@@ -93,7 +93,12 @@ def _pick(values, indexes):
     return [values[i] for i in indexes]
 
 
-def train(csv_path: str = TRAIN_CSV, model_dir: str = MODEL_DIR):
+def train(csv_path: str = TRAIN_CSV, model_dir: str = MODEL_DIR, build_baseline: bool = True,
+          margin_reduction: float = 0.0, extra_info: dict = None):
+    """모델을 학습해 model_dir 에 저장한다.
+    build_baseline: 기준값 조견표도 다시 만들지. 재학습 후보(dataset/retrain.py)는 False (지금 쓰는 표를 건드리지 않음).
+    margin_reduction: 여유 조정 값. guard.json 에 들어가 모델 해시에 포함된다.
+    extra_info: model_info.json 에 더 남길 것 (재학습 기간, 이전 버전 등)."""
     os.makedirs(model_dir, exist_ok=True)
 
     print("=" * 50)
@@ -164,6 +169,7 @@ def train(csv_path: str = TRAIN_CSV, model_dir: str = MODEL_DIR):
         tr = [k for k, t in enumerate(type_train) if t == label]
         spreads += list(ai_model.tree_spread(reg, _pick(X_train_s, tr)))
     guard = ai_model.make_guard(_pick(X, idx_train), spreads)
+    guard['margin_reduction'] = round(float(margin_reduction), 2)
     print("  AI1 범위: " + ', '.join(f"{n} {lo:.3g}~{hi:.3g}" for n, lo, hi in
                                      zip(guard['feature_names'], guard['low'], guard['high'])))
     print(f"  AI2 유형 확신 기준 {guard['type_confidence_min']}, "
@@ -232,16 +238,19 @@ def train(csv_path: str = TRAIN_CSV, model_dir: str = MODEL_DIR):
     # 모델 버전과 해시 (예측값 패킷에 붙인다. 승인 목록 대조는 보안 설계 쪽 H5)
     import datetime
     info = {'model_version': 'v' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'),
-            'model_hash': ai_model.model_hash(model_dir)}
+            'model_hash': ai_model.model_hash(model_dir),
+            'margin_reduction': guard['margin_reduction']}
+    info.update(extra_info or {})
     with open(os.path.join(model_dir, ai_model.MODEL_INFO_FILE), 'w') as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
     print(f"  저장: {os.path.join(model_dir, ai_model.MODEL_INFO_FILE)} "
           f"({info['model_version']}, sha256 {info['model_hash'][:12]}…)")
 
     # 기준값 조견표 (AI 출력과 무관하게 기록만으로 만든다)
-    import baseline
-    baseline.build(csv_path)
-    print(f"  저장: {baseline.TABLE_FILE} (기준값 조견표, AI 출력 사용 안 함)")
+    if build_baseline:
+        import baseline
+        baseline.build(csv_path)
+        print(f"  저장: {baseline.TABLE_FILE} (기준값 조견표, AI 출력 사용 안 함)")
     return metrics
 
 

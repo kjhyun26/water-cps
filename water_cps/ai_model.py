@@ -39,8 +39,11 @@ MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dataset', 
 # 모자라게 넣으면 침전수 탁도가 가파르게 오르고 넘치면 완만하게 오르기 때문에 (설계 문서 4절)
 # 약간 넘치게 넣는 편이 안전하다.
 SAFETY_MARGIN = 2.0
-# 여유 조정 (추가 학습에서 0.5씩 넓힌다. 처음 학습 단계는 0)
+# 여유 조정. 처음 학습은 0이고, 운전 기록으로 다시 학습할 때(dataset/retrain.py) 0.5씩 늘리거나 물린다.
+# 값은 guard.json 의 margin_reduction 에 들어가고(모델 해시에 포함), load_guard() 가 여기에 반영한다.
 MARGIN_REDUCTION = 0.0
+MARGIN_STEP = 0.5            # 한 번에 바꾸는 폭 (설계: 과주입은 한 번에 0.5 mg/L씩만 줄인다)
+MAX_MARGIN_REDUCTION = 1.5   # 여유 2 중 0.5는 남긴다 (자-테스트 측정 오차만큼). 설계 모의 계산도 1.5에서 멈춤
 # 자-테스트 보정 한도 (mg/L). 실험 한 번이 크게 틀려도 추천이 터무니없이 움직이지 않게
 JAR_CORRECTION_MIN = -2.0
 JAR_CORRECTION_MAX = 10.0
@@ -63,15 +66,23 @@ def jar_correction(jar_test_dose, predicted_required):
     return min(max(jar_test_dose - predicted_required, JAR_CORRECTION_MIN), JAR_CORRECTION_MAX)
 
 
-def recommend(result, correction=0.0):
-    """assess 결과로 추천 주입률과 세 부분을 낸다. required 가 None 이면 None."""
+def recommend(result, correction=0.0, margin_reduction=None):
+    """assess 결과로 추천 주입률과 세 부분을 낸다. required 가 None 이면 None.
+    margin_reduction 을 주지 않으면 불러온 모델의 값(MARGIN_REDUCTION)을 쓴다."""
+    if margin_reduction is None:
+        margin_reduction = MARGIN_REDUCTION
     if result['required'] is None:
         return None, {}
     base = result['required'] + SAFETY_MARGIN
     # 여유 조정은 평소 조건(평상시 유형, 보안 조치가 걸리지 않음)에서만
     calm = result['water_type'] == 'normal' and not result['flags']
-    reduction = MARGIN_REDUCTION if calm else 0.0
-    setpoint = base - reduction + correction
+    reduction = margin_reduction if calm else 0.0
+    # 여유 조정과 음수 자-테스트 보정(모델이 많게 예측했다)은 겹쳐 빼지 않고 큰 쪽만 뺀다.
+    # 둘 다 "덜 넣어도 된다"는 같은 방향이라 겹치면 여유 2 중 남겨 두기로 한 0.5까지 깎인다.
+    # 그래서 내리는 폭은 여유 조정 전과 같이 최대 2 (자-테스트 보정 하한)를 넘지 않는다.
+    # (재학습 검증 기간 4: 여유 1.5 + 보정 −0.9 가 겹쳐 5 NTU에서 게이트웨이 ⑦ 연속 거부·폴백, 2026-11-30)
+    down = max(reduction, -min(correction, 0.0))
+    setpoint = base - down + max(correction, 0.0)
     return setpoint, {'base': round(base, 3), 'margin_reduction': reduction,
                       'jar_correction': round(correction, 3)}
 
@@ -233,8 +244,13 @@ def load_model_info(model_dir: str = MODEL_DIR):
 
 
 def load_guard(model_dir: str = MODEL_DIR):
+    """AI1·AI2 기준과 여유 조정 값. 여유 조정은 모듈 값 MARGIN_REDUCTION 에도 반영한다
+    (ai_agent.py 와 evaluate_policy.py 는 load_guard 뒤에 recommend 를 부른다)."""
+    global MARGIN_REDUCTION
     with open(os.path.join(model_dir, GUARD_FILE)) as f:
-        return json.load(f)
+        guard = json.load(f)
+    MARGIN_REDUCTION = min(max(float(guard.get('margin_reduction', 0.0)), 0.0), MAX_MARGIN_REDUCTION)
+    return guard
 
 
 def load_models(model_dir: str = MODEL_DIR):

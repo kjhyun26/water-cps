@@ -141,6 +141,7 @@
 | `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개, 복제본 쓰기(형식·원자적·읽기 실패 건너뜀·모든 모드·쓰기 실패) (79개) |
 | `test_ai_replica_offline.py` | 없음 | 1초 | AI 복제본 읽기 검증, 없음·깨짐·멈춤에서 패킷 멈춤·경보·복귀, jartest·status, PLC 호출 없음, 가짜 게이트웨이와 이어 붙여 accept → 멈춤 → stale 폴백 → ignored (40개). `decide`는 가짜로 바꿔 끼운다 |
 | `test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부·되돌려 쓰기·ramp(수동 운영자 값 포함), 불규칙 주기 60초 구간 성질 시험 (29개) |
+| `test_ai_operations.py` | 없음 | 1분 | AI 운영 단계: 여유 조정 규칙, 재학습 → 섀도 → 승인, 오염 후보 불합격, 섀도 뒤 변조 거부, 되돌리기 (26개). 임시 복사본에서 돈다 |
 | `check_firewall.py` | sudo | 1분 | 호스트 7대 → 서버 4대 접속 행렬, 방화벽 없이/건 뒤 |
 | `verify_system.py` | sudo | 9분 | 기존 확인 1~6 (보안 끔). 14/14 유지해야 함 |
 | `verify_security.py` | sudo | 약 17분 | 시나리오를 보안 끔/켬 두 번 돌려 비교 |
@@ -150,6 +151,7 @@ cd water_cps
 venv/bin/python tests/test_gateway_offline.py
 venv/bin/python tests/test_plc2_offline.py
 venv/bin/python tests/test_ai_replica_offline.py
+venv/bin/python tests/test_ai_operations.py
 # 아래는 sudo
 sudo python3 tests/check_firewall.py 2>&1 | tee logs/check_firewall.txt
 sudo python3 tests/verify_system.py 2>&1 | tee logs/verify_system_<태그>.txt
