@@ -73,14 +73,22 @@ TURBIDITY_MAX_VALID = 1000.0        # 이 값을 넘으면 센서 고장이나 �
 SPIKE_CONFIRM_CYCLES = 5            # 의심 값이 이만큼 연속 비슷하게 읽히면 받아들인다
 
 
-def decide(turbidity, trend, models, guard, previous, correction):
-    """(추천값, assess 결과, 세 부분). AI1·AI2 판단 → 세 부분 공식 → AI1 줄이지 않음 → F1."""
+def decide(turbidity, trend, models, guard, previous, correction, limit=True):
+    """(추천값, assess 결과, 세 부분). AI1·AI2 판단 → 세 부분 공식 → AI1 줄이지 않음
+    → 한 번에 바꾸는 폭 제한(limit=True) → F1."""
     result = ai_model.assess(ai_model.features(turbidity, trend), *models, guard)
     setpoint, parts = ai_model.recommend(result, correction)
     if setpoint is None:
         return previous, result, parts          # 유형 모델 없음 → 직전 값 유지
     if result['ood']:
         setpoint = max(setpoint, previous)      # AI1: 처음 보는 입력에서는 줄이지 않는다
+    if limit:
+        target = setpoint
+        setpoint, limited = ai_model.limit_step(setpoint, previous)
+        if limited:
+            # 목표까지 다음 추천(공정 5분)마다 이어서 간다. 게이트웨이 ⑥과 어긋나지 않게 하려는 것
+            result['flags'].append('STEP_LIMITED')
+            parts['target'] = round(target, 3)
     if not DOSE_MIN <= setpoint <= DOSE_MAX:
         clipped = min(max(setpoint, DOSE_MIN), DOSE_MAX)
         print('[AI][F1] 추천값 %.2f → %.2f mg/L 로 자름' % (setpoint, clipped))
@@ -307,7 +315,7 @@ class AiAgent(HMI):
             self.check_jar_test(reading)
         # 한 번만 읽으므로 변화율을 알 수 없다. 0(변화 없음)으로 본다
         setpoint, result, parts = decide(reading, 0.0, self.models, self.guard_config,
-                                         self.setpoint, self.correction)
+                                         self.setpoint, self.correction, limit=False)
         print('탁도: %.1f NTU' % reading)
         print('유형: %s (확신 %.2f)' % (result['water_type'], result['confidence']))
         if result['ood']:

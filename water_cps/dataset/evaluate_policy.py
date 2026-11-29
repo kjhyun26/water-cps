@@ -66,6 +66,7 @@ def ai_setpoints(measured, trends, jar_tests, use_jar, scaler, clf, regressors):
             if value is not None:
                 if r['ood']:
                     value = max(value, previous)   # AI1: 처음 보는 입력에서는 줄이지 않는다
+                value, _ = ai_model.limit_step(value, previous)   # 한 번에 바꾸는 폭 제한
                 previous = min(max(value, 5.0), 50.0)   # F1
         setpoints.append(previous)
     flagged = {f: sum(1 for k, r in enumerate(results) if k % PREDICTION_STEPS == 0 and f in r['flags'])

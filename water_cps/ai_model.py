@@ -44,6 +44,17 @@ MARGIN_REDUCTION = 0.0
 # 자-테스트 보정 한도 (mg/L). 실험 한 번이 크게 틀려도 추천이 터무니없이 움직이지 않게
 JAR_CORRECTION_MIN = -2.0
 JAR_CORRECTION_MAX = 10.0
+# 추천 한 번(공정 5분)에 바꾸는 최대 폭 (mg/L). 게이트웨이 ⑥ "PLC2 현재값과 5 mg/L 이하"보다 작게 둔다.
+# 자-테스트 보정이 한 번에 붙거나 빠질 때(조류 시작·끝) 추천이 5 넘게 뛰어 ⑥에서 연속 거부되고
+# 정상인데도 폴백하는 것을 막는다. 9 mg/L 를 올리는 데 10분이면 되고, 침전 지연이 5시간이라 영향이 거의 없다.
+MAX_STEP_PER_PREDICTION = 4.0
+
+
+def limit_step(setpoint, previous):
+    """(직전 추천에서 MAX_STEP_PER_PREDICTION 안으로 자른 값, 잘랐는지)."""
+    low, high = previous - MAX_STEP_PER_PREDICTION, previous + MAX_STEP_PER_PREDICTION
+    limited = min(max(setpoint, low), high)
+    return limited, limited != setpoint
 MODEL_INFO_FILE = 'model_info.json'
 
 
