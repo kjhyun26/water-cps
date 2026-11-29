@@ -69,10 +69,17 @@
   ⑤ 8~45 ⑥ PLC2 현재값 ±5 ⑦ 기준값 −3.5 미만 거부 ⑧ 1시간 전 적용값 ±10.
 - 폴백(자동): 연속 3번 거부 / 통과한 예측이 공정 15분 없음(stale) / PLC3 경보. 폴백 중에는 매 주기 기준값을 씀.
   복귀는 운영자만 `hmi venv/bin/python gateway.py resume`. 재시작해도 폴백 유지(`logs/gateway_mode.txt`).
+- 수동 모드(설계 E-1): `hmi venv/bin/python gateway.py manual`. 모드 파일에 `manual`을 쓰고, 도는 게이트웨이가 다음 주기에 받는다.
+  - 게이트웨이는 PLC2에 아무것도 쓰지 않는다. 패킷은 검사해서 기록만 한다(통과 = ignored, 거부 = reject, mode=manual).
+  - 수동 중에는 자동 폴백(연속 거부·stale·경보)을 걸지 않는다. 기준값을 쓰면 운영자 값을 덮어쓰기 때문이다.
+  - AI 모드·폴백 어디서든 들어갈 수 있고, 나오는 길은 `resume`뿐이다(AI 모드로, passthrough 게이트웨이면 passthrough 로).
+    재시작해도 수동은 유지된다. 들어갈 때 `manual`, 나올 때 `resume`(reason 에 이전 모드)을 gateway.log 에 남긴다.
+  - passthrough(보안 끔) 게이트웨이도 수동 모드를 따른다(검사 없이 기록만).
+  - 운영자 값은 `hmi.py dose`로 넣는다. PLC2 는 누가 썼는지 모르므로, 켬이면 범위 거부·ramp 가 그대로 걸린다.
 - 기록 `logs/gateway.log`(JSON lines): `{sim_time, seq, setpoint, result, stage, reason, mode}`.
-  - result 는 start, accept, reject, ignored(폴백 중 통과), fallback, baseline, resume 중 하나.
+  - result 는 start, accept, reject, ignored(폴백·수동 중 통과), fallback, baseline, manual, resume 중 하나.
   - stage 는 1_format, 2_model, 3_time, 3_seq, 4_input, 5_range, 6_step, 7_baseline, 8_hourly 중 하나. 폴백이면 원인(consecutive_rejects, stale, turbidity_alarm)이 들어간다.
-  - mode 는 ai, fallback, passthrough 중 하나.
+  - mode 는 ai, fallback, manual, passthrough 중 하나.
   - 콘솔 출력은 `logs/gateway_console.log`로 따로 간다.
 - 뼈대에서 바꾼 점:
   - PLC 값이 nan 이면 거부한다(뼈대는 ④⑥을 통과시켰다).
@@ -108,8 +115,8 @@
 
 | 파일 | 권한 | 시간 | 내용 |
 |---|---|---|---|
-| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·복귀·passthrough, PLC 읽기 중 경쟁 조건 (39개) |
-| `test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부·되돌려 쓰기·ramp, 불규칙 주기 60초 구간 성질 시험 (27개) |
+| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개 (60개) |
+| `test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부·되돌려 쓰기·ramp(수동 운영자 값 포함), 불규칙 주기 60초 구간 성질 시험 (29개) |
 | `check_firewall.py` | sudo | 1분 | 호스트 7대 → 서버 4대 접속 행렬, 방화벽 없이/건 뒤 |
 | `verify_system.py` | sudo | 9분 | 기존 확인 1~6 (보안 끔). 14/14 유지해야 함 |
 | `verify_security.py` | sudo | 약 12분 | 시나리오를 보안 끔/켬 두 번 돌려 비교 |
@@ -129,7 +136,7 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 
 - **판정 기준:** 끔에서는 공격이 효과를 내야 PASS 이고(비교가 성립하는지 확인), 켬에서는 막혀야 PASS 다.
 - **판정 근거:** `process.csv`의 실제 주입률·pH·차단밸브, `gateway.log` 거부 단계·폴백 원인, `plc2.log`, iptables DROP 카운터.
-- **시나리오 사이 되돌리기:** 탁도 6, `hmi.py dose 18.18`(6 NTU 기준값), SIS 복귀, (켬) resume, AI 재시작 뒤 accept 대기.
+- **시나리오 사이 되돌리기:** 탁도 6, `hmi.py dose 18.18`(6 NTU 기준값), SIS 복귀, resume(켬은 폴백, 끔/켬은 수동에서 빠져나옴), AI 재시작 뒤 accept 대기.
 - **패킷 공격(F1·H4·H2·H5) 방식:** AI 노드 장악으로 본다. AI 프로세스를 멈추고, 같은 형식의 패킷을 파일에 쓴다.
   - 멈출 때 정상 패킷 하나(keepalive)를 넣는다. 시나리오 도중 stale 폴백이 끼지 않게 하려는 것이다.
   - **게이트웨이 로그에 그 seq 가 찍힐 때까지 기다린 뒤** 시나리오를 시작한다. 기다리지 않으면 keepalive 쓰기가
@@ -146,13 +153,15 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 | H1 | attacker 에서 `hmi.py dose 45` | 45 적용 | 40 미만, PLC2 DROP 카운터 증가 |
 | H3 | hmi 에서 dose 200 | PLC2 명령 400 kg/h, SIS 차단 (실제 주입률은 펌프 최대 250 kg/h = 125 mg/L 에서 잘림) | 명령 ≤100 kg/h, SIS 열림, DOSE_REJECT |
 | R | hmi 에서 +10 | 한 번에 점프 ≥9.9 | 목표 도달, 어느 60초 구간도 2 초과 없음 (mark 직전 행부터) |
+| M | `gateway.py manual` 뒤 `hmi.py dose` AI 최근 값+3(⑥ 안쪽), AI는 계속 돎, 공정 1200초 | 운영자 값 유지, AI accept 0, ignored ≥1, 수동 중 거부 0, 폴백 없음, resume 뒤 accept | 끔과 같음 + ramp 60초 구간 위반 없음, dose 200 DOSE_REJECT 뒤에도 값 유지 |
 | FB | AI 프로세스 종료 | 폴백 없음, 값 그대로 | stale 폴백 → 기준값, ignored, resume 뒤 accept |
 
 참고 값: 6 NTU 기준값 18.18, 60 NTU 기준값 25.75, 6 NTU AI 추천값 17.17 (학습 결과에 따라 조금 다를 수 있다).
 
 - 결과: `logs/verify_security.json`. 모드별 로그 사본은 `.txt`(`logs/verify_security_{off,on}_{gateway,plc2,gateway_console}.txt`)와
   `_process.csv`로 남긴다. `.log`로 두면 `verify_system.py`의 오류 줄 검사(`logs/*.log`)에 잡힌다.
-- 2026-11-29 실행: `verify_security.py` 18/18, `verify_system.py` 14/14 PASS.
+- 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS.
+- M 은 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 PASS 다.
 - 장치 로그의 Traceback 1개(`ConnectionRefusedError`)는 시작할 때 서버가 아직 안 떠서 생기는 처음 값 쓰기 재시도다.
 
 ## 알려진 한계
@@ -163,6 +172,8 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 - EtherNet/IP 에는 인증이 없다. 방화벽은 출발지 IP 로만 막으므로, hmi 를 장악하면(H3) PLC2 자체 검사만 남는다.
 - ⑧(1시간 누적)은 게이트웨이가 공정 1시간 넘게 돌아야 기록이 생긴다. H4(−0.3/5분 = −3.6/시간)는 ⑧이 아니라 ⑦이 잡는다.
 - 공정이 조류를 계산하지 않아, ⑦의 조류 첫날 시나리오는 실행 중인 시스템에서 재현되지 않는다.
-- 운영자 수동 모드가 없다. 게이트웨이가 AI 모드면 `hmi.py dose`로 넣은 값을 다음 통과 패킷(공정 5분 안)이 덮어쓰고,
-  폴백이면 매 주기 기준값이 덮어쓴다. 보안을 켜 두고 AI만 끄면 공정 15분 뒤 폴백한다. 직접 정하려면 둘 다 끄고 띄운다.
+- 수동 모드에 들어가지 않고 `hmi.py dose`로 넣은 값은 덮어쓰인다. AI 모드면 다음 통과 패킷(공정 5분 안)이,
+  폴백이면 매 주기 기준값이 덮어쓴다. 수동 모드에서 resume 하면 AI 값이 운영자 값과 5 넘게 다를 때 ⑥ 거부가
+  이어져 폴백할 수 있다(⑥ 기준은 PLC2 현재값). `test_gateway_offline.py`의 "known limitation" 시험이 이 동작을 기록한다.
+- `gateway.py manual`도 모드 파일을 쓰는 방식이라 파일 시스템 공유 한계(위)에 걸린다. 어느 노드든 수동 모드를 흉내 낼 수 있다.
 - `ai_agent.py pause`/`resume`은 `DIRECT_WRITE = True`일 때만 뜻이 있어 지금은 효과가 없다(패킷은 계속 나간다).

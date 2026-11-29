@@ -157,6 +157,19 @@ on6.cycle(process_seconds=59)
 expect('on: after long rest, +2 at once then hold for 60 s', (first, on6.applied_dose), (19.0, 19.0))
 
 
+# 수동 모드의 운영자 값도 같은 보호를 받는다: PLC2 는 누가 썼는지 모르고 태그 값만 본다 (gateway.py manual + hmi.py dose)
+on7 = FakePlc2(secure=True)
+on7.cycle()
+on7.cycle(21.0)                    # 운영자 hmi.py dose 21
+first = on7.applied_dose
+on7.cycle(200.0)                   # 운영자 실수 dose 200
+expect('manual operator value: ramp 17 -> 19 first, 200 rejected and target 21 restored',
+       (first, on7.tags['DOSE_SETPOINT'], on7.dose_setpoint), (19.0, 21.0, 21.0))
+for _ in range(3):
+    on7.cycle()
+expect('manual operator value: reaches 21 and holds', on7.applied_dose, 21.0)
+
+
 def window_violations(trace, window=60, limit=2.0):
     """적용값이 계단처럼 바뀌는 기록에서, 어떤 공정 60초 구간 안에 2 넘게 다른 두 값이 함께 있는 경우.
 

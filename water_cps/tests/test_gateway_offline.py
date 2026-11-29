@@ -1,4 +1,4 @@
-"""게이트웨이 판정 시험 (보안 조치 3단계): 가짜 PLC로 gateway.py 의 8가지 검사·폴백·복귀·passthrough 를 본다.
+"""게이트웨이 판정 시험 (보안 조치 3단계): 가짜 PLC로 gateway.py 의 8가지 검사·폴백·수동·복귀·passthrough 를 본다.
 minicps·mininet 없이 돈다. 관리자 권한 필요 없음, 1초.
 
 실행: cd ~/water_cps && venv/bin/python gateway.py approve && venv/bin/python tests/test_gateway_offline.py
@@ -223,6 +223,88 @@ gw4.start()
 gw4.step(60)
 expect('6 step: PLC2 unreadable', judged(gw4, packet(gw4, 18.0)), ('reject', '6_step'))
 
+# 수동 모드 (설계 E-1): 게이트웨이는 PLC2에 쓰지 않고 패킷은 검사해 기록만 한다. 복귀는 resume 으로만
+def operator(command):
+    os.system('%s %s/gateway.py %s > /dev/null' % (sys.executable, WATER, command))
+
+
+def results_since(mark):
+    return [json.loads(l) for l in open('logs/gateway.log').read().splitlines()[mark:]]
+
+
+os.remove('logs/gateway_mode.txt')
+gw7 = Fake()
+gw7.start()
+gw7.step(60)
+expect('manual: ai accepts before', judged(gw7, packet(gw7, 18.0)), ('accept', None))
+operator('manual')
+gw7.step(5)
+expect('manual: switch logged', (last_log()['result'], last_log()['mode']), ('manual', 'manual'))
+expect('manual: mode file', open('logs/gateway_mode.txt').read(), 'manual')
+gw7.plc['dose'] = 21.0            # 운영자가 hmi.py dose 21 을 넣었다
+writes = len(gw7.writes)
+expect('manual: passing packet only logged', judged(gw7, packet(gw7, 18.5)), ('ignored', None))
+expect('manual: bad packet still checked', judged(gw7, packet(gw7, 80.0)), ('reject', '5_range'))
+mark = len(open('logs/gateway.log').read().splitlines())
+for _ in range(3):
+    judged(gw7, packet(gw7, 80.0), keep_rejects=True)
+gw7.step(901)                     # 끊김
+gw7.plc['alarm'] = 1              # 경보
+gw7.step(5)
+gw7.plc['alarm'] = 0
+expect('manual: no auto fallback (rejects, stale, alarm)',
+       [e['result'] for e in results_since(mark) if e['result'] in ('fallback', 'baseline')], [])
+expect('manual: gateway wrote nothing to PLC2', len(gw7.writes) - writes, 0)
+expect('manual: operator value kept', gw7.plc['dose'], 21.0)
+gw8 = Fake()
+gw8.plc = dict(gw7.plc)
+gw8.start()
+expect('manual: restart keeps manual', gw8.mode, 'manual')
+operator('resume')
+gw7.step(5)
+expect('manual: resume logged', (last_log()['result'], last_log()['mode']), ('resume', 'ai'))
+expect('manual: resume reason names previous mode', '이전 manual' in last_log()['reason'], True)
+expect('manual: accept after resume', judged(gw7, packet(gw7, 19.0)), ('accept', None))
+expect('manual: PLC2 written after resume', gw7.plc['dose'], 19.0)
+# 폴백 중에도 수동으로 들어갈 수 있고, 들어가면 기준값을 더는 쓰지 않는다
+for _ in range(3):
+    judged(gw7, packet(gw7, 80.0), keep_rejects=True)
+expect('manual: fallback first', gw7.mode, 'fallback')
+operator('manual')
+gw7.step(5)
+gw7.plc['dose'] = 30.0
+writes = len(gw7.writes)
+gw7.step(5)
+gw7.step(5)
+expect('manual from fallback: baseline no longer written', (gw7.mode, len(gw7.writes) - writes, gw7.plc['dose']),
+       ('manual', 0, 30.0))
+operator('resume')
+gw7.step(5)
+expect('manual from fallback: resume goes to ai', gw7.mode, 'ai')
+
+# known limitation: 수동 모드에서 운영자 값이 AI 값과 5 mg/L 넘게 다르면, resume 직후 ⑥(PLC2 현재값 ±5)이
+# AI 패킷을 계속 거부해 연속 3번 거부 폴백이 된다 (verify_security M on 2026-11-29 에서 실제로 봄).
+# 지켜야 할 규칙이 아니라 지금 동작의 기록이다. resume 때 ⑥ 기준을 다시 잡도록 고치면 이 시험을 바꾼다
+os.remove('logs/gateway_mode.txt')
+gw9 = Fake()
+gw9.start()
+gw9.step(60)
+judged(gw9, packet(gw9, 18.0))
+operator('manual')
+gw9.step(5)
+gw9.plc['dose'] = 24.01           # 운영자 값 = AI 값 + 6.01
+operator('resume')
+gw9.step(5)
+mark = len(open('logs/gateway.log').read().splitlines())
+for _ in range(3):
+    push(packet(gw9, 18.0))
+    gw9.step(5)
+expect('known limitation: after resume, AI 5+ away from operator value -> 6_step x3 -> fallback',
+       [(e['result'], e['stage']) for e in results_since(mark)],
+       [('reject', '6_step')] * 3 + [('fallback', 'consecutive_rejects')])
+operator('resume')
+gw9.step(5)
+
 # log 형식
 keys = {'sim_time', 'seq', 'setpoint', 'result', 'stage', 'reason', 'mode'}
 expect('every log line has the 7 keys',
@@ -265,6 +347,21 @@ expect('passthrough writes 80 unchecked', gw5.plc['dose'], 80.0)
 expect('passthrough log', (last_log()['result'], last_log()['mode']), ('accept', 'passthrough'))
 expect('passthrough does not touch mode file', os.path.exists('logs/gateway_mode.txt') and
        open('logs/gateway_mode.txt').read() != 'passthrough', True)
+# 보안 끔에서도 수동 모드는 있다: passthrough 게이트웨이도 쓰지 않고, resume 이면 passthrough 로 돌아간다
+operator('manual')
+gw5.step(5)
+expect('passthrough manual: switch logged', (last_log()['result'], last_log()['mode']), ('manual', 'manual'))
+gw5.plc['dose'] = 20.0
+push(packet(gw5, 80.0))
+gw5.step(5)
+expect('passthrough manual: packet not written', (gw5.plc['dose'], last_log()['result']), (20.0, 'ignored'))
+operator('resume')
+gw5.step(5)
+expect('passthrough manual: resume back to passthrough', (gw5.mode, last_log()['result']),
+       ('passthrough', 'resume'))
+push(packet(gw5, 25.0))
+gw5.step(5)
+expect('passthrough after resume writes again', gw5.plc['dose'], 25.0)
 
 print('\nFAILS:', FAILS)
 shutil.rmtree(HERE, ignore_errors=True)

@@ -248,12 +248,15 @@ Mininet 명령창에서 넣는 명령:
 ```
 mininet> ai venv/bin/python ai_agent.py status         지금 탁도로 AI 추천값 한 번 보기
 mininet> ai venv/bin/python ai_agent.py jartest 20.5   운영자가 자-테스트 결과 입력
-mininet> hmi venv/bin/python gateway.py resume         게이트웨이 폴백 → AI 모드 복귀 (운영자 승인)
+mininet> hmi venv/bin/python gateway.py manual         수동 모드: 게이트웨이가 PLC2에 쓰지 않음
+mininet> hmi venv/bin/python hmi.py dose 20            (수동 모드에서) 운영자가 직접 설정
+mininet> hmi venv/bin/python gateway.py resume         폴백·수동 → AI 모드 복귀 (운영자 승인)
 ```
 
 - 보안을 켜면 ai 노드는 PLC2에 닿지 못해 `status`의 "PLC2 현재 설정값"이 nan 으로 나옵니다(설계대로).
 - `ai_agent.py pause`/`resume`은 AI가 PLC2에 직접 쓸 때(`DIRECT_WRITE = True`)만 뜻이 있는 명령이라 지금은 효과가 없습니다. 패킷은 계속 나갑니다.
-- `hmi.py dose`로 넣은 값은 게이트웨이가 다음 통과 패킷(공정 5분 안, 실제 약 5초)에서 덮어쓰고, 폴백 중에는 매 주기 기준값으로 덮어씁니다. 지금은 운영자 수동 모드가 없습니다. 직접 정하려면 `USE_AI_AGENT`와 `USE_SECURITY`를 둘 다 끄고 띄웁니다.
+- 운영자가 값을 직접 정할 때는 먼저 `gateway.py manual`로 수동 모드에 들어갑니다. 그러지 않으면 `hmi.py dose`로 넣은 값을 게이트웨이가 다음 통과 패킷(공정 5분 안, 실제 약 5초)에서 덮어쓰고, 폴백 중에는 매 주기 기준값으로 덮어씁니다.
+- 수동 모드에서는 AI 패킷을 검사해 기록만 하고 PLC2에 쓰지 않으며, 자동 폴백도 걸지 않습니다. 보안을 켜면 운영자 값에도 PLC2 범위(5~50)와 ramp 가 그대로 걸립니다. 빠져나오는 길은 `resume`뿐이고, 들어갈 때와 나올 때 모두 `logs/gateway.log`에 남습니다.
 
 `tests/verify_system.py`는 AI와 원수 공급기 없이 기존 구성을 시험합니다(`start_devices`의 기본값).
 
@@ -311,7 +314,7 @@ mininet> hmi venv/bin/python gateway.py resume         게이트웨이 폴백 �
 | ⑦ 기준값 | 기준값보다 3.5 mg/L 넘게 낮으면 거부 | H2, H4 |
 | ⑧ 누적 | 공정 1시간 전 적용값과 차이 ≤ 10 mg/L | H4 |
 
-연속 3번 거부, 통과한 예측이 공정 15분 없음, PLC3 침전수 탁도 경보 중 하나면 기준값(`baseline.py`)으로 폴백해 매 주기 씁니다. 내려가는 길은 자동이고 올라오는 길은 운영자 승인(`resume`)뿐입니다. 게이트웨이를 다시 띄워도 폴백은 풀리지 않습니다.
+연속 3번 거부, 통과한 예측이 공정 15분 없음, PLC3 침전수 탁도 경보 중 하나면 기준값(`baseline.py`)으로 폴백해 매 주기 씁니다. 내려가는 길은 자동이고 올라오는 길은 운영자 승인(`resume`)뿐입니다. 게이트웨이를 다시 띄워도 폴백·수동은 풀리지 않습니다. 수동 모드 중에는 자동 폴백을 걸지 않습니다.
 
 **PLC2 보호**(`plc2.py --secure`): 설정값이 5~50 mg/L 밖이면 거부하고 직전 값을 태그에 다시 씁니다(게이트웨이를 거치지 않은 쓰기에도 걸림). 실제 주입률은 공정 시각 어느 60초 구간에서도 2 mg/L 넘게 바뀌지 않게 목표값을 따라갑니다. 이 때문에 보안을 켜면 `hmi.py dose 110`으로 SIS를 일으킬 수 없습니다.
 
@@ -322,7 +325,7 @@ cd ~/water_cps
 venv/bin/python gateway.py approve            # 학습한 모델을 승인 목록에 넣기 (학습한 PC마다 한 번)
 ```
 
-승인 목록은 모델 해시가 PC마다 달라 저장소에 넣지 않습니다. 없으면 보안을 켰을 때 모든 패킷이 ②에서 거부되어 곧 폴백합니다. 폴백에서 돌아올 때는 Mininet 명령창에서 `hmi venv/bin/python gateway.py resume`.
+승인 목록은 모델 해시가 PC마다 달라 저장소에 넣지 않습니다. 없으면 보안을 켰을 때 모든 패킷이 ②에서 거부되어 곧 폴백합니다. Mininet 명령창에서 `hmi venv/bin/python gateway.py manual`은 수동 모드(설계 E-1, 게이트웨이가 PLC2에 쓰지 않음), `hmi venv/bin/python gateway.py resume`은 폴백·수동에서 AI 모드로 복귀입니다. 수동 모드는 보안을 꺼도(passthrough) 있습니다.
 
 ### 시험
 
@@ -333,14 +336,14 @@ venv/bin/python gateway.py approve            # 학습한 모델을 승인 목�
 | `tests/check_firewall.py` | sudo | 1분 | 호스트 7대 → 서버 4대 접속 행렬, 방화벽 없이/건 뒤 |
 | `tests/verify_security.py` | sudo | 약 12분 | 공격 시나리오를 보안 끔/켬으로 두 번 돌려 비교 |
 
-`verify_security.py`는 정상 운전, F1(터무니없는 예측), H4(천천히 낮추기), H2(탁도 위조), H5(모델 바꿔치기), H1(attacker 호스트에서 PLC2 쓰기), H3(HMI에서 dose 200), ramp, 폴백(AI 프로세스 종료)을 돌립니다. 끔에서는 공격이 실제로 통해야, 켬에서는 막혀야 통과입니다. 2026-11-29 마지막 실행에서 `verify_security.py` 18/18, `verify_system.py` 14/14 통과했습니다.
+`verify_security.py`는 정상 운전, F1(터무니없는 예측), H4(천천히 낮추기), H2(탁도 위조), H5(모델 바꿔치기), H1(attacker 호스트에서 PLC2 쓰기), H3(HMI에서 dose 200), ramp, 수동 모드(운영자 값 유지), 폴백(AI 프로세스 종료)을 돌립니다. 끔에서는 공격이 실제로 통해야, 켬에서는 막혀야 통과입니다. 수동 모드는 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 통과입니다. 2026-11-30 실행에서 `verify_security.py` 20/20, `verify_system.py` 14/14 통과했습니다.
 
 ### 보안 조치의 한계
 
-- Mininet 호스트는 파일 시스템을 함께 씁니다. 어느 노드든 예측값 파일, 게이트웨이 모드 파일(`logs/gateway_mode.txt`), 승인 목록을 고칠 수 있어 `resume`을 흉내 낼 수 있습니다. 네트워크가 아니라 시뮬레이션 구조의 한계입니다.
+- Mininet 호스트는 파일 시스템을 함께 씁니다. 어느 노드든 예측값 파일, 게이트웨이 모드 파일(`logs/gateway_mode.txt`), 승인 목록을 고칠 수 있어 `resume`·`manual`을 흉내 낼 수 있습니다. 네트워크가 아니라 시뮬레이션 구조의 한계입니다.
 - 방화벽은 출발지 IP로만 막습니다. hmi를 장악하면(H3) PLC2 자체 검사만 남습니다.
 - ⑧은 게이트웨이가 공정 1시간 넘게 돌아야 기록이 생깁니다. 천천히 낮추기(공정 5분마다 −0.3)는 ⑦이 잡습니다.
-- 운영자 수동 모드가 없습니다. AI가 도는 동안 `hmi.py dose`로 넣은 값은 게이트웨이가 덮어씁니다.
+- 수동 모드에 들어가지 않고 `hmi.py dose`로 넣은 값은 게이트웨이가 덮어씁니다. 수동 모드에서 `resume`하면 다음 AI 패킷이 운영자 값과 5 mg/L 넘게 다를 때 ⑥에서 거부되고, 3번 이어지면 폴백합니다.
 
 ## 일부러 남긴 한계
 

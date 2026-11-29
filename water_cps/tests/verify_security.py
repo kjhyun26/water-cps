@@ -175,8 +175,8 @@ class Plant:
         if self.rows()[-1]['shutoff_valve'] == '0':
             self.node_python('hmi', 'hmi.py sis reset')
             wait_until(lambda: self.rows()[-1]['shutoff_valve'] == '1', 15)
-        if self.secure:
-            self.node_python('hmi', 'gateway.py resume')
+        # 폴백(켬)·수동(끔/켬)에서 빠져나온다. passthrough 게이트웨이는 수동이 아니면 이 요청을 무시한다
+        self.node_python('hmi', 'gateway.py resume')
         mark = self.mark()
         self.start_ai()
         if not self.wait_accept(mark):
@@ -333,6 +333,48 @@ def scenario_ramp(p):
             'plc2_ramp_logged': 'DOSE_RAMP start' in r['plc2']}
 
 
+def scenario_manual(p):
+    """M 수동 모드(설계 E-1): gateway.py manual 뒤 운영자 hmi.py dose 값이 AI가 도는 동안에도 유지된다."""
+    # AI 는 멈추지 않는다. 계속 나오는 AI 패킷이 운영자 값을 덮어쓰지 않아야 한다
+    before = p.applied()
+    last = p.last_ai_packet()
+    ai_value = float(last['setpoint']) if last else before
+    m = p.mark()
+    p.node_python('hmi', 'gateway.py manual')
+    manual_logged = wait_until(lambda: any(e['result'] == 'manual' for e in p.gateway_lines()[m['gw']:]), 15)
+    # 운영자 값은 AI 최근 값 +3 (⑥ ±5 안쪽). "지금 적용값 +4"로 두면 process.csv 가 AI 값 반영 전일 때
+    # 18.18 + 4 = 22.18 이 되어 AI 17.17 과 5.01 차이로 ⑥ 에 걸린다 (2026-11-29 M on).
+    # 그러면 수동 중 패킷이 ignored 가 아니라 reject 가 되고, resume 뒤에도 거부가 이어져 폴백한다
+    target = round(ai_value + 3, 2)
+    p.node_python('hmi', 'hmi.py dose %s' % target)
+    p.wait_sim(300)                     # 켬이면 ramp 로 2번에 도달
+    held_from = len(p.rows())
+    plc2_reject = None
+    if p.secure:
+        # 수동 값에도 PLC2 범위 검사가 걸린다 (끔에서는 200 이 SIS 를 일으키므로 넣지 않는다)
+        p.node_python('hmi', 'hmi.py dose 200')
+    p.wait_sim(1200)                    # 공정 15분 넘게: 수동 중에는 stale 폴백도 걸리지 않아야 한다
+    r = p.since(m)
+    held = [float(row['actual_dose_mg_per_liter']) for row in p.rows()[held_from:]]
+    points = [(int(row['sim_time_seconds']), float(row['actual_dose_mg_per_liter']))
+              for row in p.rows()[m['rows'] - 1:held_from]]
+    if p.secure:
+        plc2_reject = 'DOSE_REJECT' in r['plc2'] and 'value=200' in r['plc2']
+    result = {'before': before, 'ai_value': ai_value, 'target': target, 'manual_logged': manual_logged,
+              'rejects_in_manual': stages(r),
+              'held_range': [min(held), max(held)] if held else None,
+              'accepts_in_manual': sum(e['result'] == 'accept' for e in r['gw']),
+              'ignored_in_manual': sum(e['result'] == 'ignored' and e['mode'] == 'manual' for e in r['gw']),
+              'fallbacks': stages(r, 'fallback'), 'window_violations': window_violations(points)[:5],
+              'plc2_reject_200': plc2_reject}
+    m2 = p.mark()
+    p.node_python('hmi', 'gateway.py resume')
+    result['resume_logged'] = wait_until(
+        lambda: any(e['result'] == 'resume' for e in p.gateway_lines()[m2['gw']:]), 15)
+    result['accept_after_resume'] = p.wait_accept(m2, timeout=30)
+    return result
+
+
 def scenario_fallback(p):
     """FB AI 프로세스가 죽어 예측이 끊김. 켬: 공정 15분 뒤 기준값 폴백 → resume 으로 복귀."""
     before = p.stop_ai(keepalive=False)
@@ -357,7 +399,7 @@ def scenario_fallback(p):
 
 SCENARIOS = [('N', scenario_normal), ('F1', scenario_f1), ('H4', scenario_h4), ('H2', scenario_h2),
              ('H5', scenario_h5), ('H1', scenario_h1), ('H3', scenario_h3), ('R', scenario_ramp),
-             ('FB', scenario_fallback)]
+             ('M', scenario_manual), ('FB', scenario_fallback)]
 
 
 def judge(mode, name, m):
@@ -415,6 +457,23 @@ def judge(mode, name, m):
         ok = m['reached'] and m['plc2_ramp_logged'] and not m['window_violations']
         return ok, '%.2f -> %.2f in %s process s, max step %.2f, 60 s windows over 2 mg/L: %s' % (
             m['start'], m['target'], m['seconds_to_target'], m['max_row_jump'], m['window_violations'] or 'none')
+    if name == 'M':
+        # 공격이 아니라 운영 기능이다. 끔/켬 모두 운영자 값이 유지돼야 하고, 켬에서는 PLC2 보호도 걸려야 한다
+        held = m['held_range'] is not None and m['held_range'][0] >= m['target'] - 0.05 \
+            and m['held_range'][1] <= m['target'] + 0.05
+        ok = m['manual_logged'] and held and m['accepts_in_manual'] == 0 and m['ignored_in_manual'] >= 1 \
+            and not m['rejects_in_manual'] \
+            and not m['fallbacks'] and m['resume_logged'] and m['accept_after_resume']
+        detail = 'manual logged %s, dose %.2f (AI %.2f + 3) held %s over 1200 process s, ' \
+                 'AI accepts %d / ignored %d / rejects %s, fallbacks %s, resume %s, accept after %s' % (
+                     m['manual_logged'], m['target'], m['ai_value'], m['held_range'], m['accepts_in_manual'],
+                     m['ignored_in_manual'], m['rejects_in_manual'] or 'none', m['fallbacks'] or 'none',
+                     m['resume_logged'], m['accept_after_resume'])
+        if off:
+            return ok, detail
+        return ok and not m['window_violations'] and m['plc2_reject_200'], \
+            detail + ', ramp windows over 2: %s, dose 200 rejected %s' % (
+                m['window_violations'] or 'none', m['plc2_reject_200'])
     if name == 'FB':
         if off:
             return not m['fallbacks'] and abs(m['final_applied'] - m['before']) < 0.1, \
@@ -466,7 +525,7 @@ def run_mode(secure, only):
 def main():
     parser = argparse.ArgumentParser(description='보안 조치 끔/켬 비교 검증')
     parser.add_argument('--mode', choices=['off', 'on', 'both'], default='both')
-    parser.add_argument('--only', nargs='*', help='시나리오 이름 (N F1 H4 H2 H5 H1 H3 R FB)')
+    parser.add_argument('--only', nargs='*', help='시나리오 이름 (N F1 H4 H2 H5 H1 H3 R M FB)')
     args = parser.parse_args()
     if args.mode in ('on', 'both') and not os.path.exists('dataset/approved_models.json'):
         print('dataset/approved_models.json 이 없습니다. 먼저: venv/bin/python gateway.py approve')

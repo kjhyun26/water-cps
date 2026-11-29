@@ -7,7 +7,10 @@ PLC2에 닿지 못하고, 이 게이트웨이를 거쳐야 한다.
 실행:
     python gateway.py                검사 루프 (run.USE_SECURITY = True)
     python gateway.py --passthrough  검사 없이 패킷 값을 그대로 PLC2에 쓴다 (보안 끔 비교용)
-    python gateway.py resume         폴백 → AI 모드 복귀 요청 (운영자 승인). 도는 게이트웨이가 다음 주기에 받는다
+    python gateway.py manual         수동 모드 (운영자, 설계 E-1). 게이트웨이는 PLC2에 아무것도 쓰지 않고
+                                     패킷은 검사해 기록만 한다. 운영자가 hmi.py dose 로 넣은 값이 유지된다
+    python gateway.py resume         폴백·수동 → AI 모드 복귀 요청 (운영자 승인). 도는 게이트웨이가 다음 주기에 받는다
+                                     (passthrough 게이트웨이는 passthrough 로 돌아간다)
     python gateway.py approve        지금 모델 파일을 승인 목록(dataset/approved_models.json)에 넣는다 (운영자)
 
 입력: logs/ai_predictions.jsonl (ai_agent.py, 한 줄에 패킷 하나)
@@ -15,10 +18,11 @@ PLC2에 닿지 못하고, 이 게이트웨이를 거쳐야 한다.
       기준값: baseline.py 조견표 + logs/jar_test.json 자-테스트 갱신 (AI 출력은 쓰지 않는다)
 기록: logs/gateway.log, 한 줄에 JSON 하나
       {"sim_time", "seq", "setpoint", "result", "stage", "reason", "mode"}
-      result: start | accept | reject | ignored(폴백 중이라 통과해도 적용 안 함) | fallback | baseline | resume
+      result: start | accept | reject | ignored(폴백·수동 중이라 통과해도 적용 안 함) | fallback | baseline
+              | manual(수동 모드 진입) | resume
       stage:  1_format 2_model 3_time 3_seq 4_input 5_range 6_step 7_baseline 8_hourly (거부한 검사)
               폴백일 때는 원인 consecutive_rejects | stale | turbidity_alarm
-      mode:   ai | fallback | passthrough
+      mode:   ai | fallback | manual | passthrough
 
 뼈대에서 바꾼 점:
     - 승인 목록은 model_info.json 이 아니라 따로 둔 dataset/approved_models.json (운영자 승인 때 approve 로 복사).
@@ -27,7 +31,9 @@ PLC2에 닿지 못하고, 이 게이트웨이를 거쳐야 한다.
       몇 NTU씩 바뀌어, 읽는 시각이 1~2분 어긋나면 정상 패킷이 거부되기 때문이다.
     - PLC 값을 못 읽으면(nan) 검사를 통과시키지 않는다. 뼈대는 nan 과의 비교가 거짓이라 ④⑥을 통과시켰다.
     - 파일 끝의 덜 쓰인 줄은 다음 주기에 읽는다. 시작할 때는 파일 끝부터 읽는다(지난 패킷을 다시 검사하지 않음).
-    - 재시작해도 폴백이 풀리지 않는다(logs/gateway_mode.txt 를 이어 씀). 복귀는 resume 으로만.
+    - 재시작해도 폴백·수동이 풀리지 않는다(logs/gateway_mode.txt 를 이어 씀). 복귀는 resume 으로만.
+    - 수동 모드(설계 E-1)를 더했다. 수동 중에는 자동 폴백도 걸지 않는다(기준값을 쓰면 운영자 값을 덮어쓴다).
+      PLC2 범위·ramp(plc2.py --secure)는 운영자 값에도 그대로 걸린다.
     - 자-테스트 갱신량은 실험 시각의 탁도로 계산한다 (baseline.jar_correction 의 정의).
 """
 
@@ -49,7 +55,7 @@ JAR_TEST = 'logs/jar_test.json'
 APPROVED = 'dataset/approved_models.json'
 MODE_FILE = 'logs/gateway_mode.txt'
 GATEWAY_LOG = 'logs/gateway.log'
-USAGE = 'usage: python gateway.py [--passthrough | resume | approve]'
+USAGE = 'usage: python gateway.py [--passthrough | manual | resume | approve]'
 
 REQUIRED = ('process', 'setpoint', 'unit', 'created_at', 'seq', 'model_hash', 'inputs')
 RANGE = (8.0, 45.0)              # ⑤ 게이트웨이 범위 (PLC 한계 5~50보다 좁게)
@@ -171,11 +177,16 @@ class Gateway(HMI):
         # 시작할 때는 파일 끝부터 읽는다. 지난 실행의 패킷을 다시 검사하지 않는다
         self.offset = os.path.getsize(PACKETS) if os.path.exists(PACKETS) else 0
 
-        if self.passthrough:
-            self.mode = 'passthrough'
+        # 수동이 아닐 때 돌아갈 모드. 재시작해도 폴백·수동은 풀리지 않는다 (복귀는 운영자 resume 으로만)
+        self.normal_mode = 'passthrough' if self.passthrough else 'ai'
+        saved = read_mode()
+        if saved == 'manual':
+            self.mode = 'manual'
+        elif saved == 'fallback' and not self.passthrough:
+            self.mode = 'fallback'
         else:
-            # 재시작해도 폴백은 풀리지 않는다 (복귀는 운영자 resume 으로만)
-            self.mode = 'fallback' if read_mode() == 'fallback' else 'ai'
+            self.mode = self.normal_mode
+        if not self.passthrough:
             write_atomic(MODE_FILE, self.mode)
         self.read_plcs()
         self.last_ok_time = self.sim_time
@@ -325,19 +336,16 @@ class Gateway(HMI):
         # AI가 더 새 시각으로 쓴 패킷을 ③ "미래"로 거부한다 (verify_security N on, 2026-11-29)
         lines = self.new_lines()
         self.read_plcs()
+        self.follow_operator()
         if self.passthrough:
             for line in lines:
-                self.pass_through(line)
+                if self.mode == 'manual':
+                    self.log_manual_packet(line)
+                else:
+                    self.pass_through(line)
             return
 
         base = self.baseline_now()
-        if self.mode == 'fallback' and read_mode() == 'ai':
-            self.mode = 'ai'
-            self.rejects = 0
-            self.last_ok_time = self.sim_time
-            self.logged_baseline = None
-            log_event(self.sim_time, None, None, 'resume', None, '운영자 승인으로 AI 모드 복귀', self.mode)
-
         for line in lines:
             self.handle(line, base)
 
@@ -351,6 +359,8 @@ class Gateway(HMI):
                 trigger = ('stale', '통과한 예측이 공정 %.0f분 없음' % ((self.sim_time - self.last_ok_time) / 60))
             elif int(self.alarm) == 1:
                 trigger = ('turbidity_alarm', 'PLC3 침전수 탁도 경보')
+            if trigger and read_mode() == 'manual':
+                trigger = None   # 운영자가 방금 수동을 요청했다. 다음 주기에 수동으로 넘어간다
             if trigger:
                 self.mode = 'fallback'
                 write_atomic(MODE_FILE, self.mode)
@@ -364,6 +374,33 @@ class Gateway(HMI):
                 log_event(self.sim_time, None, round(base, 4), 'baseline', None,
                           '폴백 중 기준값 씀 (자-테스트 갱신 %+.2f)' % self.correction, self.mode)
                 self.logged_baseline = base
+
+    def follow_operator(self):
+        """운영자 명령(gateway.py manual / resume)이 모드 파일에 남긴 요청을 받는다."""
+        requested = read_mode()
+        if requested == 'manual' and self.mode != 'manual':
+            previous, self.mode = self.mode, 'manual'
+            self.rejects = 0
+            log_event(self.sim_time, None, json_safe(self.current), 'manual', None,
+                      '운영자 수동 모드 (이전 %s): PLC2에 쓰지 않음, 패킷은 기록만 '
+                      '(복귀: python gateway.py resume)' % previous, self.mode)
+        elif requested == 'ai' and self.mode in ('fallback', 'manual'):
+            previous, self.mode = self.mode, self.normal_mode
+            self.rejects = 0
+            self.last_ok_time = self.sim_time
+            self.logged_baseline = None
+            log_event(self.sim_time, None, None, 'resume', None,
+                      '운영자 승인으로 %s 모드 복귀 (이전 %s)' % (self.mode, previous), self.mode)
+
+    def log_manual_packet(self, line):
+        """passthrough 게이트웨이의 수동 모드: 검사 없이 기록만 한다."""
+        try:
+            packet = json.loads(line)
+            seq, setpoint = packet.get('seq'), packet.get('setpoint')
+        except (ValueError, AttributeError):
+            seq = setpoint = None
+        log_event(self.sim_time, seq, setpoint if isinstance(setpoint, (int, float)) else None, 'ignored', None,
+                  '수동 모드라 적용 안 함 (복귀: python gateway.py resume)', self.mode)
 
     def handle(self, line, base):
         try:
@@ -390,7 +427,8 @@ class Gateway(HMI):
             log_event(self.sim_time, seq, value, 'accept', None, '8가지 검사 통과 → PLC2', self.mode)
         else:
             log_event(self.sim_time, seq, value, 'ignored', None,
-                      '검사 통과했지만 폴백 중이라 적용 안 함 (복귀: python gateway.py resume)', self.mode)
+                      '검사 통과했지만 %s 중이라 적용 안 함 (복귀: python gateway.py resume)'
+                      % ('수동' if self.mode == 'manual' else '폴백'), self.mode)
 
     def pass_through(self, line):
         """보안 끔: 검사 없이 그대로 쓴다. 숫자로 못 바꾸는 값만 건너뛴다(PLC2에 쓸 수가 없다)."""
@@ -412,6 +450,10 @@ if __name__ == '__main__':
     if arguments == ['resume']:
         write_atomic(MODE_FILE, 'ai')
         print('AI 모드 복귀 요청 (운영자 승인). 도는 게이트웨이가 다음 주기에 반영하고 logs/gateway.log 에 남긴다')
+    elif arguments == ['manual']:
+        write_atomic(MODE_FILE, 'manual')
+        print('수동 모드 요청 (운영자). 게이트웨이는 다음 주기부터 PLC2에 쓰지 않는다. '
+              '값은 hmi.py dose 로, 복귀는 gateway.py resume')
     elif arguments == ['approve']:
         sys.exit(approve())
     elif arguments in ([], ['--passthrough']):
