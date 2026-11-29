@@ -1,9 +1,11 @@
-"""게이트웨이 판정 시험 (보안 조치 3단계): 가짜 PLC로 gateway.py 의 8가지 검사·폴백·수동·복귀·passthrough 를 본다.
+"""게이트웨이 판정 시험 (보안 조치 3단계): 가짜 PLC로 gateway.py 의 8가지 검사·폴백·수동·복귀·passthrough,
+히스토리언 복제본(logs/replica.json) 쓰기를 본다.
 minicps·mininet 없이 돈다. 관리자 권한 필요 없음, 1초.
 
 실행: cd ~/water_cps && venv/bin/python gateway.py approve && venv/bin/python tests/test_gateway_offline.py
 임시 폴더에서 돌아 logs/ 를 건드리지 않는다.
 """
+import datetime
 import json
 import os
 import shutil
@@ -362,6 +364,81 @@ expect('passthrough manual: resume back to passthrough', (gw5.mode, last_log()['
 push(packet(gw5, 25.0))
 gw5.step(5)
 expect('passthrough after resume writes again', gw5.plc['dose'], 25.0)
+
+# ---------------------------------------------------------------- 히스토리언 복제본 (logs/replica.json)
+# 매 주기 PLC1 에서 읽은 SIM_TIME·AIT101 을 tmp → os.replace 로 쓴다. 읽기 실패한 주기는 쓰지 않는다. 모든 모드에서 쓴다
+def replica():
+    return json.load(open('logs/replica.json'))
+
+
+def replica_rewritten(gw, seconds=60):
+    """복제본을 지우고 한 주기 돌린 뒤 다시 생겼고 이번 주기 PLC1 시각인지."""
+    if os.path.exists('logs/replica.json'):
+        os.remove('logs/replica.json')
+    gw.step(seconds)
+    return os.path.exists('logs/replica.json') and replica()['sim_time'] == gw.plc['sim']
+
+
+if os.path.exists('logs/gateway_mode.txt'):
+    os.remove('logs/gateway_mode.txt')
+gw10 = Fake()
+gw10.start()
+gw10.plc['turb'] = 7.5
+gw10.step(60)
+r = replica()
+expect('replica: exactly 4 keys', sorted(r), ['sim_time', 'source', 'turbidity_ntu', 'written_at'])
+expect('replica: values are this cycle PLC1 read', (r['sim_time'], r['turbidity_ntu'], r['source']),
+       (gw10.plc['sim'], 7.5, 'gateway'))
+expect('replica: numbers are floats', (type(r['sim_time']), type(r['turbidity_ntu'])), (float, float))
+written = datetime.datetime.fromisoformat(r['written_at'])
+expect('replica: written_at is UTC ISO, now', (written.utcoffset(), abs(
+    (datetime.datetime.now(datetime.timezone.utc) - written).total_seconds()) < 5), (datetime.timedelta(0), True))
+replaced = []
+real_replace = gateway.os.replace
+gateway.os.replace = lambda source, target: (replaced.append((source, target)), real_replace(source, target))
+gw10.step(5)
+gateway.os.replace = real_replace
+expect('replica: atomic write (tmp -> os.replace)', ('logs/replica.json.tmp', 'logs/replica.json') in replaced, True)
+expect('replica: no tmp file left', os.path.exists('logs/replica.json.tmp'), False)
+
+# 읽기 실패한 주기는 쓰지 않는다 (직전 값을 다시 쓰면 공정 시각이 멈춘 것을 AI가 모른다)
+for label, fake_read in (('no answer', lambda tags, address: None),
+                         ('sim_time unreadable', lambda tags, address: [str(gw10.plc['turb']), '']),
+                         ('turbidity nan', lambda tags, address: ['nan', str(gw10.plc['sim'])]),
+                         ('wrong length', lambda tags, address: [str(gw10.plc['turb'])])):
+    gw10.receive_multiple = fake_read
+    expect('replica: PLC1 read failure (%s) -> not written' % label, replica_rewritten(gw10), False)
+del gw10.receive_multiple            # 다시 정상 읽기
+expect('replica: written again after read recovers', replica_rewritten(gw10), True)
+
+# 모든 모드에서 쓴다
+expect('replica: ai mode', (gw10.mode, replica_rewritten(gw10, 5)), ('ai', True))
+for _ in range(3):
+    judged(gw10, packet(gw10, 80.0), keep_rejects=True)
+expect('replica: fallback mode', (gw10.mode, replica_rewritten(gw10, 5)), ('fallback', True))
+operator('manual')
+gw10.step(5)
+expect('replica: manual mode', (gw10.mode, replica_rewritten(gw10, 5)), ('manual', True))
+operator('resume')
+gw10.step(5)
+gw11 = Fake(passthrough=True)
+gw11.start()
+expect('replica: passthrough mode', (gw11.mode, replica_rewritten(gw11)), ('passthrough', True))
+operator('manual')
+gw11.step(5)
+expect('replica: passthrough manual mode', (gw11.mode, replica_rewritten(gw11, 5)), ('manual', True))
+operator('resume')
+gw11.step(5)
+
+# 쓰기 실패(tmp 자리에 디렉터리)에도 게이트웨이는 멈추지 않고 검사·PLC2 쓰기를 계속한다. 복제본은 멈춘다
+gw10.step(5)
+frozen = replica()['sim_time']
+os.makedirs('logs/replica.json.tmp')
+expect('replica write failure: gateway keeps accepting', judged(gw10, packet(gw10, 19.0)), ('accept', None))
+expect('replica write failure: replica frozen at last value', replica()['sim_time'], frozen)
+os.rmdir('logs/replica.json.tmp')
+gw10.step(5)
+expect('replica write failure: writes again after fix', replica()['sim_time'], gw10.plc['sim'])
 
 print('\nFAILS:', FAILS)
 shutil.rmtree(HERE, ignore_errors=True)

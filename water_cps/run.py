@@ -22,6 +22,7 @@ HOST_NAMES = ['plc1', 'plc2', 'plc3', 'sis', 'hmi', 'ai', 'attacker']
 
 # AI 에이전트 사용 여부. True 이면 ai 노드에서 ai_agent.py 를 띄워 예측값 패킷
 # (logs/ai_predictions.jsonl)을 낸다. AI는 PLC2에 쓰지 않는다 (ai_agent.DIRECT_WRITE = False).
+# AI 는 PLC 를 읽지도 않는다. 탁도·공정 시각은 게이트웨이가 쓰는 logs/replica.json 에서 읽는다.
 USE_AI_AGENT = True
 # 보안 조치 사용 여부. True 이면 iptables(장치별 출발지 제한), 게이트웨이 검사, PLC2 설정값 검사를
 # 함께 켠다. False 이면 셋 다 끈다 (보안 조치 전과 비교용. 게이트웨이는 검사 없이 그대로 전달).
@@ -45,8 +46,9 @@ def clean_up_processes():
     subprocess.run(['pkill', '-f', 'plc[123].py|sis.py|physical_process.py|hmi.py|ai_agent.py|scenario_feeder.py|gateway.py'])
     # 지난 실행이 남긴 AI 멈춤 표시, 자-테스트 값, 예측값 패킷, 게이트웨이 기록·모드를 지운다
     # (지난 패킷이 남아 있으면 새 게이트웨이가 오래된 값으로 보고 거부해 바로 폴백한다)
+    # 지난 복제본이 남아 있으면 AI 가 멈춘 시각으로 시작한다
     for path in ('logs/ai_agent.pause', 'logs/jar_test.json', 'logs/ai_predictions.jsonl',
-                 'logs/gateway.log', 'logs/gateway_mode.txt'):
+                 'logs/gateway.log', 'logs/gateway_mode.txt', 'logs/replica.json'):
         if os.path.exists(path):
             os.remove(path)
 
@@ -136,14 +138,15 @@ def start_devices(network, use_ai_agent=False, feed_scenario=False, use_security
         # 원수는 망 밖에서 오는 값이므로 공정과 같이 s1(루트 이름공간)에서 돌린다
         launch(network.get('s1'), 'scenario_feeder.py', 'scenario_feeder',
                '--start-hours %s' % FEED_START_HOURS)
-    if use_ai_agent:
-        launch(network.get('ai'), 'ai_agent.py', 'ai_agent')
     if use_ai_agent or use_security:
         # 게이트웨이: AI 예측값 패킷을 검사해 통과한 값만 PLC2에 쓴다 (게이트웨이 구현안내 7장).
         # 보안을 끄면 검사 없이 그대로 쓴다(passthrough). 비교 시험에서 같은 패킷 경로를 쓰기 위해서다.
         # 콘솔 출력은 gateway_console.log. logs/gateway.log 는 게이트웨이가 직접 쓰는 판정 기록(JSON lines)
+        # AI 보다 먼저 띄운다. AI 는 게이트웨이가 쓰는 복제본(logs/replica.json)으로 탁도·공정 시각을 본다
         launch(network.get('hmi'), 'gateway.py', 'gateway_console',
                '' if use_security else '--passthrough')
+    if use_ai_agent:
+        launch(network.get('ai'), 'ai_agent.py', 'ai_agent')
 
 
 def stop(network):

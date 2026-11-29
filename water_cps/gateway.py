@@ -1,8 +1,9 @@
 """게이트웨이 (단순 버전): AI 예측값 패킷을 8가지로 검사하고, 통과한 값만 PLC2에 쓴다.
 
 기준: 게이트웨이 구현안내(AI 파트, 2026-11-28) 8장 뼈대, 중간발표 22쪽 검사, 28장 폴백.
-hmi 노드(192.168.1.50)에서 돈다. iptables 가 PLC2 쓰기를 hmi 에서만 받으므로 AI(ai 노드)는
-PLC2에 닿지 못하고, 이 게이트웨이를 거쳐야 한다.
+hmi 노드(192.168.1.50)에서 돈다. iptables 가 PLC2 쓰기를 hmi 에서만 받고, AI(ai 노드)는 어떤 PLC 에도
+접속하지 못한다. AI 는 이 게이트웨이가 쓰는 복제본(logs/replica.json)으로 탁도·공정 시각을 보고,
+추천값은 이 게이트웨이를 거쳐야 PLC2 에 닿는다.
 
 실행:
     python gateway.py                검사 루프 (run.USE_SECURITY = True)
@@ -16,6 +17,12 @@ PLC2에 닿지 못하고, 이 게이트웨이를 거쳐야 한다.
 입력: logs/ai_predictions.jsonl (ai_agent.py, 한 줄에 패킷 하나)
       PLC1 AIT101·SIM_TIME, PLC2 DOSE_SETPOINT, PLC3 TURBIDITY_ALARM (직접 읽은 원본)
       기준값: baseline.py 조견표 + logs/jar_test.json 자-테스트 갱신 (AI 출력은 쓰지 않는다)
+히스토리언 복제본: logs/replica.json (AI 노드는 PLC에 접속하지 못하고 이 파일만 읽는다)
+      매 주기 PLC1 에서 읽은 값을 tmp 에 쓰고 os.replace 로 바꾼다 (읽는 쪽이 반쯤 쓴 파일을 보지 않게).
+      {"sim_time": float, "turbidity_ntu": float, "written_at": UTC ISO, "source": "gateway"}
+      PLC1 읽기에 실패한 주기(둘 중 하나라도 못 읽음)는 쓰지 않는다. 모든 모드(ai·fallback·manual·passthrough)에서 쓴다.
+      쓰기에 실패하면 콘솔에 경보만 내고 검사·폴백은 그대로 돈다. replica 가 멈추면 AI 가 추천을 멈추고,
+      통과한 예측이 끊기므로 게이트웨이는 stale 폴백으로 간다.
 기록: logs/gateway.log, 한 줄에 JSON 하나
       {"sim_time", "seq", "setpoint", "result", "stage", "reason", "mode"}
       result: start | accept | reject | ignored(폴백·수동 중이라 통과해도 적용 안 함) | fallback | baseline
@@ -55,6 +62,7 @@ JAR_TEST = 'logs/jar_test.json'
 APPROVED = 'dataset/approved_models.json'
 MODE_FILE = 'logs/gateway_mode.txt'
 GATEWAY_LOG = 'logs/gateway.log'
+REPLICA = 'logs/replica.json'
 USAGE = 'usage: python gateway.py [--passthrough | manual | resume | approve]'
 
 REQUIRED = ('process', 'setpoint', 'unit', 'created_at', 'seq', 'model_hash', 'inputs')
@@ -85,6 +93,10 @@ def write_atomic(path, text):
     with open(temporary_path, 'w', encoding='utf-8') as f:
         f.write(text)
     os.replace(temporary_path, path)
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
 
 
 def read_mode():
@@ -128,7 +140,7 @@ def approve():
     data['approved'].append({
         'model_version': info.get('model_version'),
         'model_hash': actual,
-        'approved_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+        'approved_at': utc_now(),
         'by': os.environ.get('SUDO_USER') or getpass.getuser(),
     })
     write_atomic(APPROVED, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
@@ -174,6 +186,8 @@ class Gateway(HMI):
         self.last_seq = None
         self.rejects = 0
         self.logged_baseline = None
+        self.plc1_fresh = None        # 이번 주기에 PLC1 에서 실제로 읽은 (탁도, 공정 시각). 못 읽었으면 None
+        self.replica_failed = False
         # 시작할 때는 파일 끝부터 읽는다. 지난 실행의 패킷을 다시 검사하지 않는다
         self.offset = os.path.getsize(PACKETS) if os.path.exists(PACKETS) else 0
 
@@ -189,6 +203,7 @@ class Gateway(HMI):
         if not self.passthrough:
             write_atomic(MODE_FILE, self.mode)
         self.read_plcs()
+        self.write_replica()
         self.last_ok_time = self.sim_time
         detail = 'passthrough: 검사 없이 그대로 씀' if self.passthrough else (
             '승인 모델 %d개, 범위 %.0f~%.0f, 변화 ±%.0f, 기준값 −%.1f, 1시간 ±%.0f'
@@ -207,8 +222,10 @@ class Gateway(HMI):
 
     def read_plcs(self):
         """PLC 원본 값을 읽는다. 못 읽은 값은 직전 값을 쓰고, 처음부터 못 읽었으면 nan 으로 둔다."""
-        self.turbidity, self.sim_time = to_numbers(
-            self.receive_multiple([AIT101, SIM_TIME_PLC1], ADDRESS['plc1']), [self.turbidity, self.sim_time])
+        raw = self.receive_multiple([AIT101, SIM_TIME_PLC1], ADDRESS['plc1'])
+        fresh = to_numbers(raw, [float('nan'), float('nan')])
+        self.plc1_fresh = tuple(fresh) if all(map(finite, fresh)) else None
+        self.turbidity, self.sim_time = to_numbers(raw, [self.turbidity, self.sim_time])
         self.current = to_number(self.receive(DOSE_SETPOINT, ADDRESS['plc2']), self.current)
         self.alarm = to_number(self.receive(TURBIDITY_ALARM, ADDRESS['plc3']), self.alarm)
         if finite(self.sim_time):
@@ -218,6 +235,25 @@ class Gateway(HMI):
                     history.append((self.sim_time, value))
                 while history and self.sim_time - history[0][0] > HISTORY_SECONDS:
                     history.popleft()
+
+    def write_replica(self):
+        """히스토리언 복제본: 이번 주기에 PLC1 에서 읽은 값만 원자적으로 쓴다. 못 읽은 주기는 건너뛴다
+        (직전 값을 다시 쓰면 공정 시각이 멈춘 것을 AI가 알아채지 못한다)."""
+        if self.plc1_fresh is None:
+            return
+        turbidity, sim_time = self.plc1_fresh
+        record = {'sim_time': sim_time, 'turbidity_ntu': turbidity, 'written_at': utc_now(), 'source': 'gateway'}
+        try:
+            write_atomic(REPLICA, json.dumps(record) + '\n')
+        except OSError as error:
+            if not self.replica_failed:
+                print('[GW] 경고: 복제본 %s 를 쓰지 못함 (%s). AI 추천이 멈추고 stale 폴백으로 갈 수 있음'
+                      % (REPLICA, error), flush=True)
+            self.replica_failed = True
+            return
+        if self.replica_failed:
+            print('[GW] 복제본 쓰기 다시 됨', flush=True)
+        self.replica_failed = False
 
     def new_lines(self):
         """새로 붙은 완전한 줄. 덜 쓰인 마지막 줄은 다음 주기에 읽는다."""
@@ -336,6 +372,7 @@ class Gateway(HMI):
         # AI가 더 새 시각으로 쓴 패킷을 ③ "미래"로 거부한다 (verify_security N on, 2026-11-29)
         lines = self.new_lines()
         self.read_plcs()
+        self.write_replica()     # 모드와 상관없이 매 주기 (passthrough·수동·폴백에서도 AI 가 읽는다)
         self.follow_operator()
         if self.passthrough:
             for line in lines:

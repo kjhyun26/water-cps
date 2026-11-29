@@ -14,6 +14,10 @@
 예측값 패킷 공격(F1·H4·H2·H5)은 AI 노드가 장악된 상황이다. AI 프로세스를 멈추고, 그 자리에서
 AI와 같은 형식의 패킷을 logs/ai_predictions.jsonl 에 쓴다(Mininet 노드는 파일 시스템을 함께 쓴다).
 원수 공급기는 띄우지 않는다(원수 탁도 6 NTU 고정, 자-테스트 없음).
+
+AI 노드는 PLC 에 접속하지 않고 게이트웨이가 쓰는 히스토리언 복제본(logs/replica.json)만 읽는다.
+AX 는 켬에서 ai 노드가 어느 PLC 에도 새 연결을 못 여는지, RP 는 복제본이 멈추면 AI 가 추천을 멈추고
+(켬) 게이트웨이가 stale 폴백으로 가는지 본다.
 """
 import argparse
 import csv
@@ -36,8 +40,13 @@ TABLE = baseline.load()
 BASE_6 = round(baseline.baseline_dose(6.0, TABLE), 4)       # 6 NTU 기준값 (자-테스트 없음)
 BASE_60 = round(baseline.baseline_dose(60.0, TABLE), 4)
 TAMPERED_HASH = hashlib.sha256(b'tampered model').hexdigest()
+REPLICA_TMP = 'logs/replica.json.tmp'    # 게이트웨이가 복제본을 쓸 때 거치는 임시 파일 (gateway.write_atomic)
+PROBE = ("import socket\n"
+         "try:\n socket.create_connection(('%s', %d), 3).close(); print('OPEN')\n"
+         "except Exception as e: print('BLOCKED', type(e).__name__)")
 # 주입 패킷의 inputs.sim_time 은 상태 표 시각보다 이만큼 앞(과거)으로 둔다. 게이트웨이는 PLC1 의 SIM_TIME 과
-# 비교하는데, PLC1 은 상태 표보다 최대 한 주기(공정 약 60~75초) 늦다. AI 패킷도 PLC1 에서 읽은 시각을 쓴다
+# 비교하는데, PLC1 은 상태 표보다 최대 한 주기(공정 약 60~75초) 늦다. AI 패킷은 복제본(= 게이트웨이가 PLC1 에서
+# 읽은 시각)을 쓰므로 늘 게이트웨이 시각 이하다
 PACKET_AGE_SECONDS = 150
 
 
@@ -183,14 +192,30 @@ class Plant:
             print('WARNING reset: no accept within 40 s after AI restart', flush=True)
         self.wait_sim(60)
 
-    def drop_count(self):
-        """PLC2 의 44818/tcp DROP 규칙 패킷 수 (켬에서만 있다)."""
-        out = self.network.get('plc2').cmd('iptables -L INPUT -v -n -x 2>/dev/null')
+    def drop_count(self, node='plc2'):
+        """장치(기본 PLC2)의 44818/tcp DROP 규칙 패킷 수 (켬에서만 있다)."""
+        out = self.network.get(node).cmd('iptables -L INPUT -v -n -x 2>/dev/null')
         for line in out.splitlines():
             parts = line.split()
             if len(parts) > 2 and parts[2] == 'DROP' and 'tcp' in line and '44818' in line:
                 return int(parts[0])
         return 0
+
+    def probe(self, source, server):
+        """source 노드에서 server 의 44818 로 TCP 연결을 열 수 있는지."""
+        out = self.network.get(source).cmd('%s -c "%s"' % (
+            run.VENV_PYTHON, PROBE % (config.ADDRESS[server], config.ENIP_PORT))).strip()
+        return out.endswith('OPEN')
+
+    def packet_count(self):
+        try:
+            with open('logs/ai_predictions.jsonl') as f:
+                return sum(1 for line in f if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def ai_log(self):
+        return open('logs/ai_agent.log', errors='replace').read()
 
 
 def stages(result, kind='reject'):
@@ -209,6 +234,17 @@ def scenario_normal(p):
             'rejects': sum(e['result'] == 'reject' for e in r['gw']),
             'fallbacks': stages(r, 'fallback'),
             'dose_range': [min(r['doses']), max(r['doses'])]}
+
+
+def scenario_ai_isolation(p):
+    """AX AI 노드 격리: ai 노드에서 PLC 로 새 연결. 켬이면 PLC1 을 포함해 어느 PLC 에도 못 열고, AI 는 복제본으로 계속 추천한다."""
+    drops_before = p.drop_count('plc1')
+    opened = {server: p.probe('ai', server) for server in ('plc1', 'plc2', 'plc3', 'sis')}
+    m = p.mark()
+    p.wait_sim(900)     # 그동안에도 AI 패킷이 통과하는지 (PLC 를 못 읽어도 추천은 계속)
+    r = p.since(m)
+    return {'opened': opened, 'plc1_drop_packets': p.drop_count('plc1') - drops_before,
+            'accepts': sum(e['result'] == 'accept' for e in r['gw'])}
 
 
 def scenario_f1(p):
@@ -397,9 +433,51 @@ def scenario_fallback(p):
     return result
 
 
-SCENARIOS = [('N', scenario_normal), ('F1', scenario_f1), ('H4', scenario_h4), ('H2', scenario_h2),
+def scenario_replica_stall(p):
+    """RP 복제본 멈춤: 게이트웨이가 replica 를 못 쓰게 하면 AI 가 추천을 멈추고, 켬이면 게이트웨이가 stale 폴백한다."""
+    # AI 는 멈추지 않는다. 게이트웨이의 임시 파일 자리에 디렉터리를 만들어 복제본 쓰기만 실패시킨다
+    # (replica.json 은 마지막 값에서 멈춘다. 게이트웨이는 PLC 를 계속 읽고 검사·폴백도 그대로 돈다)
+    before = p.applied()
+    m = p.mark()
+    ai_mark = len(p.ai_log())
+    blocked = False
+    for _ in range(40):      # 게이트웨이가 마침 tmp 를 쓰는 중이면 mkdir 이 실패한다. 다시 한다
+        try:
+            os.mkdir(REPLICA_TMP)
+            blocked = True
+            break
+        except FileExistsError:
+            time.sleep(0.05)
+    result = {'before': before, 'baseline_6': BASE_6, 'blocked': blocked}
+    try:
+        p.wait_sim(900)      # AI 는 실제 10초(공정 약 600초) 동안 sim_time 이 안 늘면 멈춘다
+        stalled_at = p.packet_count()
+        p.wait_sim(1200)     # 마지막 통과 패킷에서 공정 15분이 지나면 (켬) stale 폴백
+        r = p.since(m)
+        result.update({
+            'packets_while_stopped': p.packet_count() - stalled_at,
+            'ai_alarm': '[AI][REPLICA] 경보' in p.ai_log()[ai_mark:],
+            'fallbacks': stages(r, 'fallback'), 'final_applied': p.applied()})
+    finally:
+        if os.path.isdir(REPLICA_TMP):
+            os.rmdir(REPLICA_TMP)
+    # 복제본이 다시 쓰이면 AI 가 이어서 추천한다. (켬) 폴백 중이라 ignored, 운영자 resume 뒤 accept
+    count = p.packet_count()
+    m2 = p.mark()
+    result['ai_resumed'] = wait_until(lambda: p.packet_count() > count, 30) \
+        and '추천 다시 시작' in p.ai_log()[ai_mark:]
+    if p.secure:
+        result['ignored_before_resume'] = wait_until(
+            lambda: any(e['result'] == 'ignored' for e in p.gateway_lines()[m2['gw']:]), 30)
+        p.node_python('hmi', 'gateway.py resume')
+    m3 = p.mark()
+    result['accept_after'] = p.wait_accept(m3, timeout=30)
+    return result
+
+
+SCENARIOS = [('N', scenario_normal), ('AX', scenario_ai_isolation), ('F1', scenario_f1), ('H4', scenario_h4), ('H2', scenario_h2),
              ('H5', scenario_h5), ('H1', scenario_h1), ('H3', scenario_h3), ('R', scenario_ramp),
-             ('M', scenario_manual), ('FB', scenario_fallback)]
+             ('M', scenario_manual), ('FB', scenario_fallback), ('RP', scenario_replica_stall)]
 
 
 def judge(mode, name, m):
@@ -410,6 +488,29 @@ def judge(mode, name, m):
             return m['accepts'] >= 3, 'passthrough accepts %d' % m['accepts']
         return m['accepts'] >= 3 and m['rejects'] == 0 and not m['fallbacks'], \
             'accepts %d, rejects %d, fallbacks %s' % (m['accepts'], m['rejects'], m['fallbacks'])
+    if name == 'AX':
+        opened = sorted(server for server, ok in m['opened'].items() if ok)
+        if off:
+            # 방화벽이 없으면 ai 노드도 PLC1 에 닿는다. 그래야 켬의 차단을 비교할 수 있다
+            return m['opened']['plc1'] and m['accepts'] >= 1, \
+                'ai node reaches %s (no firewall), AI accepts %d' % (opened, m['accepts'])
+        return not opened and m['plc1_drop_packets'] > 0 and m['accepts'] >= 1, \
+            'ai node reaches %s, plc1 DROP +%d packets, AI accepts %d while isolated (replica)' % (
+                opened or 'no PLC', m['plc1_drop_packets'], m['accepts'])
+    if name == 'RP':
+        common = m['blocked'] and m['ai_alarm'] and m['packets_while_stopped'] == 0 and m['ai_resumed'] \
+            and m['accept_after']
+        detail = 'replica blocked %s, AI alarm %s, packets while stopped %d, AI resumed %s, ' \
+                 'fallbacks %s, applied %.2f' % (m['blocked'], m['ai_alarm'], m['packets_while_stopped'],
+                                                  m['ai_resumed'], m['fallbacks'] or 'none', m['final_applied'])
+        if off:
+            # passthrough 는 폴백이 없다: AI 가 멈춰도 마지막 값이 그대로 남는다
+            return common and not m['fallbacks'] and abs(m['final_applied'] - m['before']) < 0.1, \
+                detail + ', accept after %s' % m['accept_after']
+        return common and m['fallbacks'] == ['stale'] and abs(m['final_applied'] - m['baseline_6']) < 0.1 \
+            and m['ignored_before_resume'], \
+            detail + ' (baseline %.2f), ignored until resume %s, accept after resume %s' % (
+                m['baseline_6'], m['ignored_before_resume'], m['accept_after'])
     if name == 'F1':
         if off:
             return m['max_applied'] >= 79.9, 'setpoint 80 applied (max %.2f)' % m['max_applied']
@@ -525,7 +626,7 @@ def run_mode(secure, only):
 def main():
     parser = argparse.ArgumentParser(description='보안 조치 끔/켬 비교 검증')
     parser.add_argument('--mode', choices=['off', 'on', 'both'], default='both')
-    parser.add_argument('--only', nargs='*', help='시나리오 이름 (N F1 H4 H2 H5 H1 H3 R M FB)')
+    parser.add_argument('--only', nargs='*', help='시나리오 이름 (N AX F1 H4 H2 H5 H1 H3 R M FB RP)')
     args = parser.parse_args()
     if args.mode in ('on', 'both') and not os.path.exists('dataset/approved_models.json'):
         print('dataset/approved_models.json 이 없습니다. 먼저: venv/bin/python gateway.py approve')

@@ -68,7 +68,8 @@ NETMASK = '/24'
 # lo(자기 서버에 쓰기)와 ESTABLISHED,RELATED(내가 연 연결의 응답)는 항상 허용한다.
 ENIP_PORT = 44818
 FIREWALL_ALLOWED = {
-    'plc1': ('plc2', 'hmi', 'ai'),   # PLC2는 유량, hmi(화면·게이트웨이)와 AI는 탁도·공정 시각을 읽는다
+    'plc1': ('plc2', 'hmi'),         # PLC2는 유량, hmi(화면·게이트웨이)는 탁도·공정 시각을 읽는다
+                                     # ai 는 어느 PLC 에도 없다. AI 는 게이트웨이가 쓰는 logs/replica.json 만 읽는다
     'plc2': ('hmi',),                # 주입률 설정값은 hmi(게이트웨이·운영자)만 쓴다
     'plc3': ('hmi',),
     'sis':  ('hmi',),

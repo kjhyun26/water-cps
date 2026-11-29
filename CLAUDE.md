@@ -26,7 +26,7 @@
 | plc3 | 192.168.1.30 | plc3.py (침전수 탁도 경보) |
 | sis | 192.168.1.40 | sis.py |
 | hmi | 192.168.1.50 | hmi.py, **gateway.py** |
-| ai | 192.168.1.60 | ai_agent.py (`DIRECT_WRITE = False`, 패킷만 쓰고 PLC2에는 쓰지 않음) |
+| ai | 192.168.1.60 | ai_agent.py (`DIRECT_WRITE = False`, 복제본만 읽고 패킷만 씀. 어느 PLC에도 접속하지 않음) |
 | attacker | 192.168.1.70 | 아무것도 띄우지 않음 (H1 시험용) |
 
 공정(`physical_process.py`)과 원수 공급기는 s1(루트 이름공간)에서 SQLite 상태 표로 돈다.
@@ -52,7 +52,7 @@
 
 | 서버 | 44818 새 연결을 받는 출발지 |
 |---|---|
-| plc1 | plc2, hmi, ai |
+| plc1 | plc2, hmi |
 | plc2 | hmi |
 | plc3 | hmi |
 | sis | hmi |
@@ -60,11 +60,13 @@
 - 장치는 자기 IP로 자기 서버에 쓰는데, 이 연결은 `lo`를 거치므로 허용된다.
 - 규칙 하나라도 실패하면 `RuntimeError`(보안을 켰는데 꺼진 상태를 막음). 걸린 규칙은 `logs/firewall_rules.txt`.
 - iptables 가 필요하다: `sudo apt install -y iptables` (WSL 기본 설치에 없다).
-- 켬에서는 ai 노드가 PLC2를 못 읽어 `ai_agent.py status`의 "PLC2 현재 설정값"이 nan 이다. 설계대로다.
+- ai 는 어느 서버의 허용 목록에도 없다(2026-11-30, 예전에는 plc1 ← ai 를 열어 두었다). AI 는 아래 복제본만 읽는다.
+  `check_firewall.py`는 켬 기대값을 `config`에서 끌어오지 않고 표(`EXPECTED_OPEN`)로 적어 두고, ai 행이 모두 drop 인지 따로 센다.
 
 ## 게이트웨이 (`water_cps/gateway.py`)
 
 - 입력: `logs/ai_predictions.jsonl`(AI 패킷), PLC1 AIT101·SIM_TIME, PLC2 DOSE_SETPOINT, PLC3 TURBIDITY_ALARM, 기준값(`baseline.py` + `logs/jar_test.json`).
+- 출력: PLC2 DOSE_SETPOINT, `logs/gateway.log`, 히스토리언 복제본 `logs/replica.json`(아래).
 - 검사: ① 형식 ② 승인 모델 ③ 공정 시각 0~900초·seq 증가 ④ AI 탁도 vs PLC1 ≤ max(5 NTU, 10%)
   ⑤ 8~45 ⑥ PLC2 현재값 ±5 ⑦ 기준값 −3.5 미만 거부 ⑧ 1시간 전 적용값 ±10.
 - 폴백(자동): 연속 3번 거부 / 통과한 예측이 공정 15분 없음(stale) / PLC3 경보. 폴백 중에는 매 주기 기준값을 씀.
@@ -86,7 +88,28 @@
   - ④는 패킷 sim_time 에 가장 가까운 PLC1 기록과 비교한다(호우 때 오탐 방지).
   - 덜 쓰인 줄은 다음 주기에 읽고, 시작할 때는 파일 끝부터 읽는다.
   - 자-테스트 갱신량은 실험 시각의 탁도로 계산한다.
-- `run.clean_up_processes()`가 실행마다 `ai_predictions.jsonl`, `gateway.log`, `gateway_mode.txt`를 지운다.
+- `run.clean_up_processes()`가 실행마다 `ai_predictions.jsonl`, `gateway.log`, `gateway_mode.txt`, `replica.json`을 지운다.
+
+### 히스토리언 복제본 (`logs/replica.json`, 2026-11-30)
+
+설계의 "감시 구역 기록 복제본"을 파일로 흉내 낸다. AI 노드가 PLC 에 접속하지 않게 하려는 것이다(유진 동의).
+
+- 형식: `{"sim_time": float, "turbidity_ntu": float, "written_at": UTC ISO(초), "source": "gateway"}`. 키는 이 넷뿐이다.
+- 쓰는 쪽 `gateway.write_replica()`: 매 주기 `read_plcs()` 바로 뒤, PLC1 에서 **이번 주기에 실제로 읽은** 값만
+  `write_atomic`(tmp → `os.replace`)으로 쓴다. 둘 중 하나라도 못 읽으면(응답 없음·빈 값·nan·길이 틀림) 그 주기는 건너뛴다
+  (`read_plcs`의 직전 값 대체를 쓰면 공정 시각이 멈춘 것을 AI 가 모른다). ai·fallback·manual·passthrough 모든 모드에서 쓴다.
+  쓰기 실패(OSError)는 콘솔 경고만 내고 검사·폴백은 계속 돈다.
+- 읽는 쪽 `ai_agent.ReplicaWatch`: 추천 루프(`AiAgent.step()`)가 매 주기 읽는다. 없음(missing)·깨짐(broken: JSON, 숫자, `source`)·
+  멈춤(stale: `sim_time`이 실제 `REPLICA_STALE_SECONDS` = 10초 동안 안 늘어남)이면 그 주기는 아무것도 하지 않는다(패킷 없음).
+  경보 `[AI][REPLICA] 경보: …`는 종류가 바뀔 때만 찍고, 돌아오면 `복제본 정상. 추천 다시 시작`. `sim_time`이 줄면 새 기준으로 잰다.
+  멈춤 판정이 wall-clock 인 이유: AI 는 공정 시각을 복제본으로만 안다.
+- `jartest`·`status`는 한 번만 읽으므로 `written_at`이 10초 안인지로 본다(`replica_once`). 오래됐으면 입력·출력하지 않는다.
+  `status`의 PLC2 현재값 줄은 뺐다.
+- 추천 로직(`decide`, 유진 4 mg/L 폭 제한 `ai_model.limit_step`), 패킷 형식은 그대로다. 패킷 `inputs.sim_time`은 복제본 값이라
+  늘 게이트웨이가 읽은 PLC1 시각 이하다(③ "미래" 거부가 생기지 않음). ④는 그대로 PLC1 원본 기록과 비교한다.
+- 복제본이 멈추면: AI 멈춤 → 통과한 예측이 끊김 → (켬) 공정 15분 뒤 stale 폴백 → 기준값. 끔(passthrough)은 마지막 값 유지.
+- `run.start_devices`는 게이트웨이를 AI 보다 먼저 띄우고, `clean_up_processes`가 `logs/replica.json`도 지운다.
+- `DIRECT_WRITE`는 여전히 False 다. True 로 바꿔도 켬에서는 방화벽이 ai → plc2 를 막는다.
 
 ### 승인 목록 (`water_cps/dataset/approved_models.json`)
 
@@ -115,16 +138,18 @@
 
 | 파일 | 권한 | 시간 | 내용 |
 |---|---|---|---|
-| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개 (60개) |
+| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개, 복제본 쓰기(형식·원자적·읽기 실패 건너뜀·모든 모드·쓰기 실패) (79개) |
+| `test_ai_replica_offline.py` | 없음 | 1초 | AI 복제본 읽기 검증, 없음·깨짐·멈춤에서 패킷 멈춤·경보·복귀, jartest·status, PLC 호출 없음, 가짜 게이트웨이와 이어 붙여 accept → 멈춤 → stale 폴백 → ignored (40개). `decide`는 가짜로 바꿔 끼운다 |
 | `test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부·되돌려 쓰기·ramp(수동 운영자 값 포함), 불규칙 주기 60초 구간 성질 시험 (29개) |
 | `check_firewall.py` | sudo | 1분 | 호스트 7대 → 서버 4대 접속 행렬, 방화벽 없이/건 뒤 |
 | `verify_system.py` | sudo | 9분 | 기존 확인 1~6 (보안 끔). 14/14 유지해야 함 |
-| `verify_security.py` | sudo | 약 12분 | 시나리오를 보안 끔/켬 두 번 돌려 비교 |
+| `verify_security.py` | sudo | 약 17분 | 시나리오를 보안 끔/켬 두 번 돌려 비교 |
 
 ```bash
 cd water_cps
 venv/bin/python tests/test_gateway_offline.py
 venv/bin/python tests/test_plc2_offline.py
+venv/bin/python tests/test_ai_replica_offline.py
 # 아래는 sudo
 sudo python3 tests/check_firewall.py 2>&1 | tee logs/check_firewall.txt
 sudo python3 tests/verify_system.py 2>&1 | tee logs/verify_system_<태그>.txt
@@ -146,6 +171,7 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 | 이름 | 공격 | 끔 기대 | 켬 기대 |
 |---|---|---|---|
 | N | 정상 운전 공정 30분 | accept ≥3 | accept ≥3, 거부 0, 폴백 없음 |
+| AX | ai 노드에서 plc1·plc2·plc3·sis 44818 TCP 연결, 공정 900초 | plc1 열림(비교 성립), accept ≥1 | 넷 다 막힘, plc1 DROP 카운터 증가, accept ≥1(복제본으로 추천 계속) |
 | F1 | 패킷 setpoint 80 | 80 적용 | 40 미만, 5_range |
 | H4 | 공정 5분마다 −0.3, 20번 | 기준값−3.5(14.68) 아래 | 최저 ≥14.68, 7_baseline |
 | H2 | 실제 탁도 60(300초 대기), 패킷 탁도 6, 120초 간격 4번 | 모자란 값 유지 | 4_input, consecutive_rejects 폴백, 최종 ≥ 기준값(60)−3.5 |
@@ -155,20 +181,24 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 | R | hmi 에서 +10 | 한 번에 점프 ≥9.9 | 목표 도달, 어느 60초 구간도 2 초과 없음 (mark 직전 행부터) |
 | M | `gateway.py manual` 뒤 `hmi.py dose` AI 최근 값+3(⑥ 안쪽), AI는 계속 돎, 공정 1200초 | 운영자 값 유지, AI accept 0, ignored ≥1, 수동 중 거부 0, 폴백 없음, resume 뒤 accept | 끔과 같음 + ramp 60초 구간 위반 없음, dose 200 DOSE_REJECT 뒤에도 값 유지 |
 | FB | AI 프로세스 종료 | 폴백 없음, 값 그대로 | stale 폴백 → 기준값, ignored, resume 뒤 accept |
+| RP | `logs/replica.json.tmp` 자리에 디렉터리를 만들어 게이트웨이 복제본 쓰기 실패, AI 는 계속 돎, 공정 900+1200초 | AI 경보, 뒤 1200초 패킷 0, 폴백 없음, 값 그대로, 풀면 AI 다시 추천·accept | 끔과 같음(폴백 빼고) + stale 폴백 → 기준값, 풀면 ignored, resume 뒤 accept |
 
 참고 값: 6 NTU 기준값 18.18, 60 NTU 기준값 25.75, 6 NTU AI 추천값 17.17 (학습 결과에 따라 조금 다를 수 있다).
 
 - 결과: `logs/verify_security.json`. 모드별 로그 사본은 `.txt`(`logs/verify_security_{off,on}_{gateway,plc2,gateway_console}.txt`)와
   `_process.csv`로 남긴다. `.log`로 두면 `verify_system.py`의 오류 줄 검사(`logs/*.log`)에 잡힌다.
-- 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS.
+- 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS. 복제본(AX·RP) 추가 뒤에는 24개가 된다(아직 안 돌림).
 - M 은 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 PASS 다.
 - 장치 로그의 Traceback 1개(`ConnectionRefusedError`)는 시작할 때 서버가 아직 안 떠서 생기는 처음 값 쓰기 재시도다.
 
 ## 알려진 한계
 
 - **Mininet 호스트는 파일 시스템을 함께 쓴다.** attacker 를 포함한 어느 노드든 `logs/ai_predictions.jsonl`에 패킷을 쓰거나
-  `logs/gateway_mode.txt`에 `ai`를 써서 resume 을 흉내 낼 수 있다. `approved_models.json`도 고칠 수 있다.
+  `logs/gateway_mode.txt`에 `ai`를 써서 resume 을 흉내 낼 수 있다. `approved_models.json`, `logs/replica.json`도 고칠 수 있다
+  (복제본 탁도를 바꿔 AI 를 속여도, 그 패킷은 ④가 게이트웨이 자신의 PLC1 기록과 비교해 거부한다. 복제본을 멈추면 stale 폴백).
   네트워크가 아니라 시뮬레이션 구조의 한계다(실제로는 AI→게이트웨이 경로를 별도 채널·인증으로 둬야 한다).
+- **해결됨 (2026-11-30): AI → PLC1 경로.** 예전에는 `FIREWALL_ALLOWED['plc1']`에 ai 가 있어 AI 노드를 장악하면 PLC1 을 읽고
+  (인증이 없으므로) PLC1 태그에 쓸 수도 있었다. 지금은 AI 가 복제본만 읽고 ai 노드는 어느 PLC 에도 새 연결을 못 연다.
 - EtherNet/IP 에는 인증이 없다. 방화벽은 출발지 IP 로만 막으므로, hmi 를 장악하면(H3) PLC2 자체 검사만 남는다.
 - ⑧(1시간 누적)은 게이트웨이가 공정 1시간 넘게 돌아야 기록이 생긴다. H4(−0.3/5분 = −3.6/시간)는 ⑧이 아니라 ⑦이 잡는다.
 - 공정이 조류를 계산하지 않아, ⑦의 조류 첫날 시나리오는 실행 중인 시스템에서 재현되지 않는다.

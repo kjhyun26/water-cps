@@ -6,7 +6,7 @@
 - 제어 계층: 센서를 읽고 펌프와 밸브를 움직이는 PLC 세 대와 SIS(PLC와 따로 두는 안전 장치).
 - HMI: 값을 보여 주고 설정값을 넣는 최소한의 화면.
 
-AI 주입률 예측은 아래 "AI 에이전트" 절에, 게이트웨이·방화벽·PLC2 보호는 "보안 조치" 절에 있습니다. 게이트웨이는 단순 버전이라 설계의 구역 분리(감시 구역, 운전 기록 서버·복제본·중계 서버)는 만들지 않았습니다.
+AI 주입률 예측은 아래 "AI 에이전트" 절에, 게이트웨이·방화벽·PLC2 보호는 "보안 조치" 절에 있습니다. 게이트웨이는 단순 버전이라 설계의 구역 분리(감시 구역, 운전 기록 서버·복제본·중계 서버)는 만들지 않았고, 히스토리언 복제본만 게이트웨이가 쓰는 파일(`logs/replica.json`)로 흉내 냅니다. AI 노드는 어느 PLC에도 접속하지 않습니다.
 
 ## 무엇이 무엇을 하나
 
@@ -48,6 +48,7 @@ AI 주입률 예측은 아래 "AI 에이전트" 절에, 게이트웨이·방화�
       ├─ verify_control_logic.py     SIS·PLC3 판정에 센서값을 순서대로 넣어 봄
       ├─ verify_system.py            전체를 띄우고 확인 1~6 자동 실행
       ├─ test_gateway_offline.py  test_plc2_offline.py   게이트웨이·PLC2 보호 판정 (가짜 통신)
+      ├─ test_ai_replica_offline.py  AI 가 복제본을 읽고, 멈추면 추천을 멈추는지 (가짜 통신)
       ├─ check_firewall.py           방화벽 접속 행렬
       └─ verify_security.py          공격 시나리오를 보안 끔/켬으로 비교
 ```
@@ -247,14 +248,14 @@ watch -n 1 cat ~/water_cps/logs/hmi_screen.txt   # 다른 터미널: HMI 화면
 Mininet 명령창에서 넣는 명령:
 
 ```
-mininet> ai venv/bin/python ai_agent.py status         지금 탁도로 AI 추천값 한 번 보기
+mininet> ai venv/bin/python ai_agent.py status         복제본의 지금 탁도로 AI 추천값 한 번 보기
 mininet> ai venv/bin/python ai_agent.py jartest 20.5   운영자가 자-테스트 결과 입력
 mininet> hmi venv/bin/python gateway.py manual         수동 모드: 게이트웨이가 PLC2에 쓰지 않음
 mininet> hmi venv/bin/python hmi.py dose 20            (수동 모드에서) 운영자가 직접 설정
 mininet> hmi venv/bin/python gateway.py resume         폴백·수동 → AI 모드 복귀 (운영자 승인)
 ```
 
-- 보안을 켜면 ai 노드는 PLC2에 닿지 못해 `status`의 "PLC2 현재 설정값"이 nan 으로 나옵니다(설계대로).
+- AI 노드는 PLC를 읽지 않습니다. `status`와 `jartest`도 탁도·공정 시각을 복제본(`logs/replica.json`)에서 읽고, 복제본이 없거나 실제 10초 넘게 갱신되지 않았으면 경보만 내고 멈춥니다. 그래서 `status`에는 PLC2 현재 설정값 줄이 없습니다(`logs/gateway.log`나 HMI 화면에서 봅니다).
 - `ai_agent.py pause`/`resume`은 AI가 PLC2에 직접 쓸 때(`DIRECT_WRITE = True`)만 뜻이 있는 명령이라 지금은 효과가 없습니다. 패킷은 계속 나갑니다.
 - 운영자가 값을 직접 정할 때는 먼저 `gateway.py manual`로 수동 모드에 들어갑니다. 그러지 않으면 `hmi.py dose`로 넣은 값을 게이트웨이가 다음 통과 패킷(공정 5분 안, 실제 약 5초)에서 덮어쓰고, 폴백 중에는 매 주기 기준값으로 덮어씁니다.
 - 수동 모드에서는 AI 패킷을 검사해 기록만 하고 PLC2에 쓰지 않으며, 자동 폴백도 걸지 않습니다. 보안을 켜면 운영자 값에도 PLC2 범위(5~50)와 ramp 가 그대로 걸립니다. 빠져나오는 길은 `resume`뿐이고, 들어갈 때와 나올 때 모두 `logs/gateway.log`에 남습니다.
@@ -264,7 +265,7 @@ mininet> hmi venv/bin/python gateway.py resume         폴백·수동 → AI 모
 ### 팀 설계와 아직 다른 점
 
 - 입력 센서: 설계는 원수 탁도·pH·수온·전기전도도인데, 공정이 원수 탁도만 만들어 탁도와 변화율만 씁니다. 조류 유형 분류도 그래서 없습니다.
-- 읽는 곳: 설계는 감시 구역의 기록 복제본에서 읽는데, 구역이 아직 없어 PLC1에서 직접 읽습니다. 구역이 생기면 읽는 주소만 바꿉니다.
+- 읽는 곳 (해결됨, 2026-11-30): 설계대로 기록 복제본에서 읽습니다. 감시 구역·운전 기록 서버가 없어 게이트웨이가 매 주기 PLC1에서 읽은 값을 `logs/replica.json`에 쓰고, AI는 그 파일만 읽습니다. 예전에는 AI가 PLC1에 직접 접속했고 방화벽도 ai → plc1을 열어 두었습니다. 지금은 막혀 있습니다(아래 "보안 조치").
 - 쓰는 곳: 설계대로 AI는 PLC2에 쓰지 않고 게이트웨이를 거칩니다. 설계의 중계 서버 대신 예측값 파일(`logs/ai_predictions.jsonl`)을 씁니다.
 - 여유 조정(추가 학습)과 14일 재학습·섀도 운전은 구현하지 않았습니다.
 - 학습 데이터는 MiniCPS 운전 기록이 아니라 같은 공정 수식을 빠르게 돌려 만듭니다.
@@ -292,15 +293,28 @@ mininet> hmi venv/bin/python gateway.py resume         폴백·수동 → AI 모
 |---|---|---|
 | plc1, plc2, plc3, sis | 192.168.1.10~40 | 제어 장치 |
 | hmi | 192.168.1.50 | 화면(hmi.py), 게이트웨이(gateway.py) |
-| ai | 192.168.1.60 | AI 에이전트. 패킷만 쓰고 PLC2에는 쓰지 않음 |
+| ai | 192.168.1.60 | AI 에이전트. 복제본을 읽고 패킷만 씀. 어느 PLC에도 접속하지 않음 |
 | attacker | 192.168.1.70 | 공격 시험용. 아무것도 띄우지 않음 |
 
 **방화벽**(장치마다 iptables): `lo`와 이미 연 연결의 응답은 허용하고, EtherNet/IP(44818) 새 연결은 아래 출발지만 받습니다. 걸린 규칙은 `logs/firewall_rules.txt`에 남습니다.
 
 | 서버 | 받는 출발지 |
 |---|---|
-| plc1 | plc2, hmi, ai |
+| plc1 | plc2, hmi |
 | plc2, plc3, sis | hmi |
+
+ai 노드는 어느 서버의 허용 목록에도 없습니다. AI가 보는 탁도·공정 시각은 아래 복제본에서 옵니다.
+
+**히스토리언 복제본**(`logs/replica.json`): 게이트웨이가 매 주기 PLC1에서 읽은 공정 시각(SIM_TIME)과 원수 탁도(AIT101)를 임시 파일에 쓰고 `os.replace`로 바꿔 넣습니다(읽는 쪽이 반쯤 쓴 파일을 보지 않게). 형식은 다음과 같습니다.
+
+```json
+{"sim_time": 432000.0, "turbidity_ntu": 6.0, "written_at": "2026-11-30T05:12:09+00:00", "source": "gateway"}
+```
+
+- PLC1 읽기에 실패한 주기(둘 중 하나라도 못 읽음)는 쓰지 않습니다. 직전 값을 다시 쓰면 공정 시각이 멈춘 것을 AI가 알 수 없기 때문입니다.
+- 게이트웨이의 모든 모드(AI, 폴백, 수동, 보안 끔의 passthrough)에서 씁니다. 쓰기에 실패해도 게이트웨이의 검사·폴백은 그대로 돕니다.
+- AI(`ai_agent.py`)는 이 파일이 없거나, 깨졌거나(JSON·숫자·`source` 확인), `sim_time`이 실제 10초(공정 약 600초) 넘게 늘지 않으면 추천(패킷 쓰기)을 멈추고 `[AI][REPLICA] 경보`를 남깁니다. 정상이 되면 이어서 냅니다. 추천이 끊기면 게이트웨이는 공정 15분 뒤 stale 폴백으로 기준값을 씁니다.
+- `run.py`는 실행마다 지난 복제본을 지웁니다. 게이트웨이를 AI보다 먼저 띄웁니다.
 
 **게이트웨이**(`gateway.py`, hmi 노드): AI 예측값 패킷을 8가지로 검사하고 통과한 값만 PLC2에 씁니다. 판정은 `logs/gateway.log`에 JSON 한 줄씩 남깁니다.
 
@@ -332,16 +346,18 @@ venv/bin/python gateway.py approve            # 학습한 모델을 승인 목�
 
 | 파일 | 권한 | 시간 | 내용 |
 |---|---|---|---|
-| `tests/test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·복귀 |
+| `tests/test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·복귀, 복제본 쓰기 |
+| `tests/test_ai_replica_offline.py` | 없음 | 1초 | AI 복제본 읽기, 없음·깨짐·멈춤에서 추천 멈춤과 복귀, 게이트웨이와 이어 붙여 stale 폴백 |
 | `tests/test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부와 ramp |
 | `tests/check_firewall.py` | sudo | 1분 | 호스트 7대 → 서버 4대 접속 행렬, 방화벽 없이/건 뒤 |
-| `tests/verify_security.py` | sudo | 약 12분 | 공격 시나리오를 보안 끔/켬으로 두 번 돌려 비교 |
+| `tests/verify_security.py` | sudo | 약 17분 | 공격 시나리오를 보안 끔/켬으로 두 번 돌려 비교 |
 
-`verify_security.py`는 정상 운전, F1(터무니없는 예측), H4(천천히 낮추기), H2(탁도 위조), H5(모델 바꿔치기), H1(attacker 호스트에서 PLC2 쓰기), H3(HMI에서 dose 200), ramp, 수동 모드(운영자 값 유지), 폴백(AI 프로세스 종료)을 돌립니다. 끔에서는 공격이 실제로 통해야, 켬에서는 막혀야 통과입니다. 수동 모드는 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 통과입니다. 2026-11-30 실행에서 `verify_security.py` 20/20, `verify_system.py` 14/14 통과했습니다.
+`verify_security.py`는 정상 운전, AI 노드 격리(ai 노드에서 PLC 접속), F1(터무니없는 예측), H4(천천히 낮추기), H2(탁도 위조), H5(모델 바꿔치기), H1(attacker 호스트에서 PLC2 쓰기), H3(HMI에서 dose 200), ramp, 수동 모드(운영자 값 유지), 폴백(AI 프로세스 종료), 복제본 멈춤(AI 추천 멈춤 → 폴백)을 돌립니다. 끔에서는 공격이 실제로 통해야, 켬에서는 막혀야 통과입니다. 수동 모드는 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 통과입니다. 2026-11-30 실행에서 `verify_security.py` 20/20, `verify_system.py` 14/14 통과했습니다(복제본 시나리오 AX·RP 추가 전).
 
 ### 보안 조치의 한계
 
-- Mininet 호스트는 파일 시스템을 함께 씁니다. 어느 노드든 예측값 파일, 게이트웨이 모드 파일(`logs/gateway_mode.txt`), 승인 목록을 고칠 수 있어 `resume`·`manual`을 흉내 낼 수 있습니다. 네트워크가 아니라 시뮬레이션 구조의 한계입니다.
+- Mininet 호스트는 파일 시스템을 함께 씁니다. 어느 노드든 예측값 파일, 게이트웨이 모드 파일(`logs/gateway_mode.txt`), 승인 목록, 복제본(`logs/replica.json`)을 고칠 수 있어 `resume`·`manual`을 흉내 내거나 AI가 보는 탁도를 바꿀 수 있습니다(바꾼 탁도로 낸 패킷은 ④가 PLC1 원본과 비교해 거부합니다). 네트워크가 아니라 시뮬레이션 구조의 한계입니다.
+- 해결됨 (2026-11-30): AI → PLC1 경로. 예전에는 방화벽이 ai 노드의 PLC1 접속을 허용해, AI 노드를 장악하면 PLC1을 읽고 EtherNet/IP로 PLC1 태그에 쓸 수도 있었습니다. 지금은 AI가 복제본만 읽고 ai 노드는 어느 PLC에도 접속하지 못합니다(`check_firewall.py`, `verify_security.py` AX).
 - 방화벽은 출발지 IP로만 막습니다. hmi를 장악하면(H3) PLC2 자체 검사만 남습니다.
 - ⑧은 게이트웨이가 공정 1시간 넘게 돌아야 기록이 생깁니다. 천천히 낮추기(공정 5분마다 −0.3)는 ⑦이 잡습니다.
 - 수동 모드에 들어가지 않고 `hmi.py dose`로 넣은 값은 게이트웨이가 덮어씁니다. 수동 모드에서 `resume`하면 다음 AI 패킷이 운영자 값과 5 mg/L 넘게 다를 때 ⑥에서 거부되고, 3번 이어지면 폴백합니다.
