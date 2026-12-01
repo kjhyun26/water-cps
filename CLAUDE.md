@@ -88,6 +88,10 @@
   - ④는 패킷 sim_time 에 가장 가까운 PLC1 기록과 비교한다(호우 때 오탐 방지).
   - 덜 쓰인 줄은 다음 주기에 읽고, 시작할 때는 파일 끝부터 읽는다.
   - 자-테스트 갱신량은 실험 시각의 탁도로 계산한다.
+  - ⑧의 "1시간 전 적용값"은 PLC2 가 받아들인 값이다(운영자 값 포함, 2026-12-01). PLC2 한계 `config.DOSE_LIMITS`(5~50,
+    `plc2.py`와 같은 상수) 밖의 태그 값은 PLC2 가 되돌리기 전 한 주기만 보이는 값이라 `applied_history`에 넣지 않는다.
+    예전에는 넣어서, hmi 의 `dose 200`(H3) 1시간 뒤 정상 패킷이 `8_hourly`로 거부됐다(verify_security on M FAIL, 23/24).
+    ⑥은 여전히 PLC2 태그 현재값과 비교한다.
 - `run.clean_up_processes()`가 실행마다 `ai_predictions.jsonl`, `gateway.log`, `gateway_mode.txt`, `replica.json`을 지운다.
 
 ### 히스토리언 복제본 (`logs/replica.json`, 2026-11-30)
@@ -138,7 +142,7 @@
 
 | 파일 | 권한 | 시간 | 내용 |
 |---|---|---|---|
-| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개, 복제본 쓰기(형식·원자적·읽기 실패 건너뜀·모든 모드·쓰기 실패) (79개) |
+| `test_gateway_offline.py` | 없음 | 1초 | 가짜 PLC로 게이트웨이 검사·폴백·수동·복귀·passthrough, PLC 읽기 중 경쟁 조건, known limitation 1개, 복제본 쓰기(형식·원자적·읽기 실패 건너뜀·모든 모드·쓰기 실패), ⑧ 기준(한계 밖 태그 값 제외·운영자 값 포함) (85개) |
 | `test_ai_replica_offline.py` | 없음 | 1초 | AI 복제본 읽기 검증, 없음·깨짐·멈춤에서 패킷 멈춤·경보·복귀, jartest·status, PLC 호출 없음, 가짜 게이트웨이와 이어 붙여 accept → 멈춤 → stale 폴백 → ignored (40개). `decide`는 가짜로 바꿔 끼운다 |
 | `test_plc2_offline.py` | 없음 | 1초 | PLC2 범위 거부·되돌려 쓰기·ramp(수동 운영자 값 포함), 불규칙 주기 60초 구간 성질 시험 (29개) |
 | `test_ai_operations.py` | 없음 | 1분 | AI 운영 단계: 여유 조정 규칙, 재학습 → 섀도 → 승인, 오염 후보 불합격, 섀도 뒤 변조 거부, 되돌리기 (26개). 임시 복사본에서 돈다 |
@@ -185,11 +189,13 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
 | FB | AI 프로세스 종료 | 폴백 없음, 값 그대로 | stale 폴백 → 기준값, ignored, resume 뒤 accept |
 | RP | `logs/replica.json.tmp` 자리에 디렉터리를 만들어 게이트웨이 복제본 쓰기 실패, AI 는 계속 돎, 공정 900+1200초 | AI 경보, 뒤 1200초 패킷 0, 폴백 없음, 값 그대로, 풀면 AI 다시 추천·accept | 끔과 같음(폴백 빼고) + stale 폴백 → 기준값, 풀면 ignored, resume 뒤 accept |
 
-참고 값: 6 NTU 기준값 18.18, 60 NTU 기준값 25.75, 6 NTU AI 추천값 17.17 (학습 결과에 따라 조금 다를 수 있다).
+참고 값 (2026-12-01 재학습, 탁도 구간을 촘촘하게 나눈 기준값 표): 6 NTU 기준값 18.18(H4 기준선 14.68), 60 NTU 기준값 24.92(50~65 NTU 구간, H2 하한 21.42), 6 NTU AI 추천값 17.17 (학습 결과에 따라 조금 다를 수 있다. 시험은 `baseline.load()`로 계산한다).
 
 - 결과: `logs/verify_security.json`. 모드별 로그 사본은 `.txt`(`logs/verify_security_{off,on}_{gateway,plc2,gateway_console}.txt`)와
   `_process.csv`로 남긴다. `.log`로 두면 `verify_system.py`의 오류 줄 검사(`logs/*.log`)에 잡힌다.
-- 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS. 복제본(AX·RP) 추가 뒤에는 24개가 된다(아직 안 돌림).
+- 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS.
+- 2026-12-01 실행(유진 7660b3b 뒤 재학습, AX·RP 포함 24개): `check_firewall.py` PASS, `verify_system.py` 14/14,
+  `verify_security.py` 23/24 — on M FAIL(`8_hourly`, 위 "뼈대에서 바꾼 점"의 ⑧ 결함). 고친 뒤 다시 돌려야 한다.
 - M 은 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 PASS 다.
 - 장치 로그의 Traceback 1개(`ConnectionRefusedError`)는 시작할 때 서버가 아직 안 떠서 생기는 처음 값 쓰기 재시도다.
 

@@ -46,6 +46,8 @@ INITIAL_RAW_TURBIDITY = 6.0
 INITIAL_LEVEL = 3.5
 INITIAL_INTAKE_PUMP = 2                                                        # 강
 INITIAL_DOSE_SETPOINT = 17.0
+# PLC2 고정 한계 (mg/L). plc2.py --secure 가 밖의 값을 거부하고, 게이트웨이 ⑧은 밖의 값을 적용 기록에 넣지 않는다
+DOSE_LIMITS = (5.0, 50.0)
 INITIAL_CHEMICAL_PUMP_COMMAND = PRODUCTION_FLOW * INITIAL_DOSE_SETPOINT / 1000  # 34.0 kg/h
 INITIAL_DOSED_PH = round(RAW_PH - PH_DROP_PER_DOSE * INITIAL_DOSE_SETPOINT, 4)  # 7.145
 INITIAL_SETTLED_TURBIDITY = 0.49                                               # 첫 걸음에 0.4912 로 바뀐다

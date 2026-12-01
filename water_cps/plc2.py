@@ -16,7 +16,7 @@ import time
 from minicps.devices import PLC
 
 from config import (
-    ADDRESS, DEVICE_SLEEP_SECONDS, DOSE_SETPOINT, FIT102, INITIAL_CHEMICAL_PUMP_COMMAND,
+    ADDRESS, DEVICE_SLEEP_SECONDS, DOSE_LIMITS, DOSE_SETPOINT, FIT102, INITIAL_CHEMICAL_PUMP_COMMAND,
     INITIAL_DOSE_SETPOINT, P201, PLC2_TAGS, PRODUCTION_FLOW, SIM_TIME, STATE, server_protocol, to_number,
     write_initial_values,
 )
@@ -24,7 +24,6 @@ from config import (
 OWN_ADDRESS = ADDRESS['plc2']
 PLC1_ADDRESS = ADDRESS['plc1']
 
-DOSE_LIMITS = (5.0, 50.0)          # mg/L, PLC 고정 한계
 RAMP_PER_MINUTE = 2.0              # mg/L, 공정 시각 어느 60초 구간에서도 이보다 많이 바꾸지 않는다
 RAMP_WINDOW_SECONDS = 60
 

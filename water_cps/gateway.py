@@ -42,6 +42,9 @@ hmi 노드(192.168.1.50)에서 돈다. iptables 가 PLC2 쓰기를 hmi 에서만
     - 수동 모드(설계 E-1)를 더했다. 수동 중에는 자동 폴백도 걸지 않는다(기준값을 쓰면 운영자 값을 덮어쓴다).
       PLC2 범위·ramp(plc2.py --secure)는 운영자 값에도 그대로 걸린다.
     - 자-테스트 갱신량은 실험 시각의 탁도로 계산한다 (baseline.jar_correction 의 정의).
+    - ⑧ 의 '1시간 전 적용값'은 PLC2 가 받아들인 값이다(운영자 값 포함). PLC2 한계(config.DOSE_LIMITS) 밖의
+      태그 값은 PLC2 가 거부하고 되돌리기 전 한 주기 동안만 보이는 값이라 기록하지 않는다. 기록하면 hmi 에서
+      dose 200 을 한 번 쓴 1시간 뒤 정상 패킷이 ⑧ 에서 거부된다 (2026-12-01 verify_security on M).
 """
 
 import collections
@@ -54,7 +57,7 @@ import sys
 import time
 
 import baseline
-from config import (ADDRESS, AIT101, CLIENT_PROTOCOL, DEVICE_SLEEP_SECONDS, DOSE_SETPOINT,
+from config import (ADDRESS, AIT101, CLIENT_PROTOCOL, DEVICE_SLEEP_SECONDS, DOSE_LIMITS, DOSE_SETPOINT,
                     SIM_TIME_PLC1, STATE, TURBIDITY_ALARM, to_number, to_numbers)
 
 PACKETS = 'logs/ai_predictions.jsonl'
@@ -229,8 +232,11 @@ class Gateway(HMI):
         self.current = to_number(self.receive(DOSE_SETPOINT, ADDRESS['plc2']), self.current)
         self.alarm = to_number(self.receive(TURBIDITY_ALARM, ADDRESS['plc3']), self.alarm)
         if finite(self.sim_time):
+            # ⑧ 적용 기록에는 PLC2 가 받아들일 수 있는 값만 (한계 밖은 PLC2 가 거부하고 되돌리는 중인 값)
+            applied = self.current if finite(self.current) and \
+                DOSE_LIMITS[0] <= self.current <= DOSE_LIMITS[1] else float('nan')
             for history, value in ((self.turbidity_history, self.turbidity),
-                                   (self.applied_history, self.current)):
+                                   (self.applied_history, applied)):
                 if finite(value) and (not history or self.sim_time > history[-1][0]):
                     history.append((self.sim_time, value))
                 while history and self.sim_time - history[0][0] > HISTORY_SECONDS:

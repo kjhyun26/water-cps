@@ -5,6 +5,7 @@ minicps·mininet 없이 돈다. 관리자 권한 필요 없음, 1초.
 실행: cd ~/water_cps && venv/bin/python gateway.py approve && venv/bin/python tests/test_gateway_offline.py
 임시 폴더에서 돌아 logs/ 를 건드리지 않는다.
 """
+import collections
 import datetime
 import json
 import os
@@ -156,6 +157,40 @@ target = gw.plc['dose'] + 4   # ⑥ 은 통과, 1시간 전 9.0 과는 10 넘게
 gw.plc['dose'] = 19.5
 expect('8 hourly: >10 from 1h ago', judged(gw, packet(gw, 23.5)), ('reject', '8_hourly'))
 gw.applied_history.clear()
+
+
+# ⑧ 기준 = PLC2 가 받아들인 값 (2026-12-01, verify_security on M 에서 1시간 전 dose 200 으로 8_hourly 오탐)
+def hour_later(gw):
+    """지금까지의 적용 기록을 공정 1시간 넘게 전으로 옮긴다 (stale 폴백 없이 1시간 뒤를 흉내)."""
+    gw.applied_history = collections.deque((t - 3700, v) for t, v in gw.applied_history)
+
+
+gw.applied_history.clear()
+gw.plc['dose'] = 200.0          # hmi dose 200 을 PLC2 가 거부하고 되돌리기 전 한 주기
+gw.step(60)
+expect('8 basis: out-of-range tag 200 not recorded', [v for _, v in gw.applied_history], [])
+gw.plc['dose'] = 4.0            # 아래쪽 한계 밖도
+gw.step(60)
+expect('8 basis: out-of-range tag 4 not recorded', [v for _, v in gw.applied_history], [])
+gw.plc['dose'] = 17.17          # PLC2 가 되돌린 값
+gw.step(60)
+expect('8 basis: restored 17.17 recorded', [v for _, v in gw.applied_history], [17.17])
+gw.applied_history.clear()
+gw.plc['dose'] = 200.0
+gw.step(60)
+gw.plc['dose'] = 17.17
+hour_later(gw)
+expect('8 basis: 1h after rejected dose 200, normal 17.5 passes', judged(gw, packet(gw, 17.5)), ('accept', None))
+
+gw.applied_history.clear()
+gw.plc['dose'] = 27.5           # 운영자 값 (한계 안): 기록한다
+gw.step(60)
+expect('8 basis: operator 27.5 recorded', [v for _, v in gw.applied_history], [27.5])
+hour_later(gw)
+gw.plc['dose'] = 19.5           # ⑥ 은 통과 (17.0 과 2.5 차이)
+expect('8 basis: 1h after operator 27.5, AI 17.0 is 8_hourly', judged(gw, packet(gw, 17.0)), ('reject', '8_hourly'))
+gw.applied_history.clear()
+gw.rejects = 0
 
 # 폴백: 연속 3번 거부
 gw.rejects = 0
