@@ -195,7 +195,8 @@ sudo python3 tests/verify_security.py --mode on --only H1 H3      # 일부만
   `_process.csv`로 남긴다. `.log`로 두면 `verify_system.py`의 오류 줄 검사(`logs/*.log`)에 잡힌다.
 - 2026-11-30 실행: `verify_security.py` 20/20(M 포함), `verify_system.py` 14/14 PASS.
 - 2026-12-01 실행(유진 7660b3b 뒤 재학습, AX·RP 포함 24개): `check_firewall.py` PASS, `verify_system.py` 14/14,
-  `verify_security.py` 23/24 — on M FAIL(`8_hourly`, 위 "뼈대에서 바꾼 점"의 ⑧ 결함). 고친 뒤 다시 돌려야 한다.
+  `verify_security.py` 23/24 — on M FAIL(`8_hourly`, 위 "뼈대에서 바꾼 점"의 ⑧ 결함).
+  ⑧ 수정(6266eeb) 뒤 `verify_security.py` **24/24**(894초), `verify_system.py` **14/14** PASS (`logs/*_final2.txt`).
 - M 은 공격이 아니라 운영 기능이라 끔/켬 모두 운영자 값이 유지돼야 PASS 다.
 - 장치 로그의 Traceback 1개(`ConnectionRefusedError`)는 시작할 때 서버가 아직 안 떠서 생기는 처음 값 쓰기 재시도다.
 
